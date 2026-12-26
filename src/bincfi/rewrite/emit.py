@@ -48,7 +48,7 @@ Non-allocated sections, never loaded: `.bincfi.map` lists (original, translated)
 every instruction, for tools (gdb, M7); the runtime never reads it. `.bincfi.sites` describes
 every indirect branch site but returns (rewrite/sites.py).
 
-Header (format 11; 10 before the JIT record, 9 before JIT engines, 8 before M5d's shadow stack, 7 before the system-call site table, 6 before the shadow stack, 5 before
+Header (format 12, abi.FORMAT: the interface vector at 160, docs/abi.md; 11 before it, 10 before the JIT record, 9 before JIT engines, 8 before M5d's shadow stack, 7 before the system-call site table, 6 before the shadow stack, 5 before
 the original code became non-executable, 4 before calls and returns were paired, 3 before the
 system-call hooks), all offsets relative to the module's load base:
     0  "BINCFI\\0\\0"          8  u32 format, u32 flags (bit 0: position independent;
@@ -78,6 +78,8 @@ system-call hooks), all offsets relative to the module's load base:
   148  u32 jit_engines        (a program's opt-in: bit id-1 for each engine it enables; set by
                               `bincfi jit enable`, 0 when rewritten)
   152  u32 jit, jit_size      (the JIT record, 0 for none)
+  160  u8 abi[8]              (the interface vector: per interface the version this module uses,
+                              0 if it uses none; abi.py, docs/abi.md)
        Everything about JIT engines, these fields included, is the JIT package's: jit/emit.py.
 
 The link page (first page of the data segment) holds three pointers that ld.so's runtime
@@ -104,6 +106,7 @@ import importlib.resources
 from collections import Counter
 from dataclasses import dataclass, field
 
+from bincfi import abi
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.jumptables import reg64
 from bincfi.analysis.anchors import HOOK_STACK, RET_CTX, RET_JUMP, find_anchors
@@ -118,13 +121,14 @@ from bincfi.rewrite.libffi import MAP_FFI
 from bincfi.rewrite.libffi import MAX_ENTRIES as MAX_FFI_ENTRIES
 from bincfi.rewrite.mtt import HashTable, build_table
 
-FORMAT = 11
-HEADER_SIZE = 160
+FORMAT = abi.FORMAT  # where the interface vector is (abi.py)
+HEADER_SIZE = abi.HEADER_ABI + abi.SIZE
 FLAG_PIC = 1
 FLAG_STATIC = 4  # a static program carrying the loader's runtime (rewrite/ldso.py)
 FLAG_FFI = 8  # libffi: closure entries listed at offset 84 (rewrite/libffi.py)
 FLAG_DEBUG = 32  # the runtime in this module honours the debug variables (bincfi rewrite --debug-options)
 FLAG_FFI_CARRY = 64  # libffi before 3.3: ffi[0] takes CF, ffi[1]/ffi[2] are stc/clc stubs to it
+_ABI_PLACEHOLDER = "# the interface vector"
 CLONE_FAMILY = frozenset({56, 58, 435})  # clone, vfork, clone3: inline at their sites (lookup.s BINCFI_CLONE)
 # A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (an inline
 # push was dropped for its code size: docs/design.md, M5c performance).
@@ -717,6 +721,21 @@ class Emitter:
             flags |= FLAG_DEBUG
         return flags
 
+    def _abi_line(self) -> str:
+        """The interface vector (abi.py): each interface this module's code and header use,
+        decided from what was emitted."""
+        k = self.stats.kinds
+        used = {"core"}
+        if k["syscall_clone"] or k["syscall_hook"] or (self.rseq is not None and self.rseq.sections):
+            used.add("sys")
+        if k["ss_hook"] or k["ss_stack"] or k["ret_context"] or k["ret_jump"] or self._landing_pads():
+            used.add("hooks")
+        if self.ffi is not None:
+            used.add("ffi")
+        if self.jit is not None:
+            used.add("jit")
+        return "\t.byte " + ", ".join(str(b) for b in abi.vector(frozenset(used)))
+
     def _header(self, ret_table: HashTable, call_table: HashTable) -> None:
         image = self.image
         # A module may have no code at all (openSUSE's libicudata: data only): an empty range
@@ -743,13 +762,17 @@ class Emitter:
             "\t.long __bincfi_lptab-__bincfi_base, __bincfi_lptab_end-__bincfi_lptab",
             f"\t.org __bincfi_header+{jit_emit.HEADER_JIT}",
             *jit_emit.header(self.jit),
+            f"\t.org __bincfi_header+{abi.HEADER_ABI}",
+            _ABI_PLACEHOLDER,  # the interface vector, once the translation shows what is used (_abi_line)
             f"\t.org __bincfi_header+{HEADER_SIZE}",
         ]
 
     def emit(self) -> EmittedModule:
         targets = self.a.targets
-        ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS]
-        call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS]
+        native = jit_emit.untabled(self.jit)  # a JIT engine module's static zones
+        keep = lambda a: not any(lo <= a < hi for lo, hi in native)  # noqa: E731
+        ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS and keep(a)]
+        call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS and keep(a)]
         ret_table, call_table = build_table(ret_keys), build_table(call_keys)
         out = self.out
         out += [
@@ -792,6 +815,7 @@ class Emitter:
             out += ["\t.cfi_startproc", f".Lbincfi_ffi_stc:\n\tstc\n\tjmp {entry}", f".Lbincfi_ffi_clc:\n\tclc\n\tjmp {entry}", "\t.cfi_endproc"]
         out += jit_emit.gates(self.jit, _label, NOPL_SITE)  # a JIT engine module's gate stubs
         self._translation()
+        out[out.index(_ABI_PLACEHOLDER)] = self._abi_line()
         self._table("__bincfi_mtt_ret", ret_table)
         self._table("__bincfi_mtt_call", call_table)
         out += ["\t.balign 8", "__bincfi_systab:"]

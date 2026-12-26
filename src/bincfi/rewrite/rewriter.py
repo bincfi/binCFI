@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from bincfi import abi
 from bincfi.analysis.module import Analysis, analyze
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
@@ -162,7 +163,11 @@ def rewrite(
         content=content,
         header_offset=0,
         header_size=HEADER_SIZE,
-        extra_sections=[(".bincfi.map", mapping), (sites.SECTION, asm.sections[sites.SECTION])],
+        extra_sections=[
+            (".bincfi.map", mapping),
+            (sites.SECTION, asm.sections[sites.SECTION]),
+            (abi.STAMP_SECTION, abi.made_by().encode() + b"\0"),  # which binCFI made it (prewarm --refresh)
+        ],
         code_size=len(code),
         alloc_sections=[(".bincfi.eh_frame", *unwind["eh_frame"]), (".bincfi.eh_frame_hdr", *unwind["hdr"])],
         eh_frame_hdr=unwind["hdr"],

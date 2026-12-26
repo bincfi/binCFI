@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""V8 (Node.js's libnode): its embedded blob (docs/cases.md JIT-7).
+"""V8 (Node.js 18 and later): the engine, and its embedded blob (docs/cases.md JIT-7).
 
 V8 compiles its builtins (JSEntry, the bytecode handlers, the interpreter's entry, ...) when
 V8 itself is built, and links them into the module's text as one blob, the embedded blob's
@@ -16,17 +16,33 @@ file-backed part of an executable segment, no FDE covers any of it, all of it is
 no instruction outside it branches into it directly. A module whose facts do not hold has no
 blob found; its summary says which fact failed.
 
-This is analysis only: the rewrite of a module with a V8 blob is unchanged; `bincfi analyze`
-and the rewrite summary report it (jit/__init__.py).
+The engine is one module: libnode (Debian, Ubuntu, Fedora, Rocky 10), or a `node` program
+with V8 linked in that does not load libnode (Rocky 8 and 9, Amazon Linux, openSUSE, nodejs.org's
+builds). Its facts (docs/design.md "JIT engines" v2):
+  - the blob is found (above); it is the module's static zone: its original code runs natively
+    in opted-in processes, entered by the module's own indirect calls and jumps, as JIT code is
+    (C2). Node 10's V8 exports no accessor and Node 12's (V8 7.x) a single blob of data and
+    code: no blob is found and they stay strict (docs/cases.md JIT-7);
+  - allocation sites: every request of executable memory the module makes by a call. V8's code
+    space is RWX up to Node 18 and R|W|X-toggled later; from Node 20 V8 also maps its builtins a
+    second time, from the module's own file, inside its code range: a zone like any other;
+  - the allowed set A: the functions the module takes the address of and its code-pointer
+    labels, outside the blob (not its exports: unlike PHP's extensions, no module hands
+    libnode's exports to V8, and an export of 4 bytes, `MacroAssembler::DecompressTagged`,
+    could take no entry; docs/cases.md JIT-16).
 """
 
 from __future__ import annotations
 
+import os
+import re
 from dataclasses import dataclass
+from pathlib import Path
 
+from bincfi.analysis.module import Analysis
 from bincfi.analysis.targets import TargetClass
 from bincfi.disasm import Flow
-from bincfi.jit.core import export
+from bincfi.jit.core import Allowed, ExecRequest, JitError, code_labels, export, taken_functions
 
 V8_BLOB_CODE = "_ZN2v88internal23DefaultEmbeddedBlobCodeEv"  # v8::internal::DefaultEmbeddedBlobCode()
 V8_BLOB_CODE_SIZE = "_ZN2v88internal27DefaultEmbeddedBlobCodeSizeEv"  # v8::internal::DefaultEmbeddedBlobCodeSize()
@@ -51,9 +67,11 @@ class V8Blob:
         )
 
 
-def _variable(a, name: str, size: int) -> int:
-    """The variable an exported accessor returns: `[endbr64;] mov X(%rip),REG; ret` or
-    `[endbr64;] lea X(%rip),R; mov (R),REG; ret`, with REG of `size` bytes."""
+def _accessor(a, name: str, size: int) -> tuple[str, int]:
+    """What an exported accessor returns: ("variable", X) for `[endbr64;] mov X(%rip),REG; ret`
+    or `[endbr64;] lea X(%rip),R; mov (R),REG; ret`, with REG of `size` bytes; ("address", X)
+    for `[endbr64;] lea X(%rip),%rax; ret` (V8 since Node 20 links the blob as a symbol of its
+    own and returns its address; docs/cases.md JIT-7)."""
     insn = a.dis.at(export(a, name))
     if insn is not None and insn.mnemonic == "endbr64":
         insn = a.dis.next_insn(insn)
@@ -64,7 +82,9 @@ def _variable(a, name: str, size: int) -> int:
     if insn is not None and insn.flow == Flow.RET:
         first, last = body[0] if body else None, body[-1] if body else None
         if len(body) == 1 and first.mnemonic == "mov" and first.mem is not None and first.mem.base == "rip" and first.mem.size == size:
-            return first.rip_ref
+            return "variable", first.rip_ref
+        if len(body) == 1 and first.mnemonic == "lea" and first.rip_ref is not None and first.reg_ops[0] == "rax" and size == 8:
+            return "address", first.rip_ref
         if (
             len(body) == 2
             and first.mnemonic == "lea"
@@ -76,8 +96,15 @@ def _variable(a, name: str, size: int) -> int:
             and last.mem.disp == 0
             and last.mem.size == size
         ):
-            return first.rip_ref
-    raise V8BlobError(f"{name} is no load of a variable")
+            return "variable", first.rip_ref
+    raise V8BlobError(f"{name} is no load of a variable or an address")
+
+
+def _variable(a, name: str, size: int) -> int:
+    kind, x = _accessor(a, name, size)
+    if kind != "variable":
+        raise V8BlobError(f"{name} is no load of a variable")
+    return x
 
 
 def find_v8_blob(a) -> tuple[V8Blob | None, str | None]:
@@ -86,8 +113,8 @@ def find_v8_blob(a) -> tuple[V8Blob | None, str | None]:
     if export(a, V8_BLOB_CODE) is None or export(a, V8_BLOB_CODE_SIZE) is None:
         return None, None
     try:
-        slot = _variable(a, V8_BLOB_CODE, 8)
-        start = a.image.pointer_at(slot)
+        kind, slot = _accessor(a, V8_BLOB_CODE, 8)
+        start = a.image.pointer_at(slot) if kind == "variable" else slot
         if start is None:
             raise V8BlobError(f"no pointer at {slot:#x}")
         size_var = _variable(a, V8_BLOB_CODE_SIZE, 4)
@@ -113,7 +140,7 @@ def find_v8_blob(a) -> tuple[V8Blob | None, str | None]:
             if insn.target is None:
                 continue
             inside, into = start <= insn.addr < end, start <= insn.target < end
-            if into and not inside:
+            if into and not inside and insn.addr in a.reachable:
                 raise V8BlobError(f"{insn.addr:#x} branches to {insn.target:#x} directly")
             if inside and not into:
                 exits.add(insn.target)
@@ -145,3 +172,32 @@ def rewrite_line(a) -> str | None:
     if blob is None:
         return why
     return f"{blob.summary()}; binCFI finds none of V8's entry points in it, so a call into it is a violation (docs/cases.md JIT-7)"
+
+
+SONAMES = r"libnode\.so\.\d+"
+PROGRAMS = r"node(js)?(-?\d+)?"
+
+
+def member(image) -> bool:
+    """A `node` program with V8 linked in (not loading libnode, which the soname names)."""
+    name = Path(os.path.realpath(image.path)).name if image.path else ""
+    if image.interp is None or image.soname is not None or not re.fullmatch(PROGRAMS, name):
+        return False
+    if any(re.fullmatch(SONAMES, n) for n in image.needed):
+        return False
+    return any(s.name == V8_BLOB_CODE and s.defined for s in image.dynamic_symbols)
+
+
+def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
+    blob, why = find_v8_blob(a)
+    if blob is None:
+        raise JitError(why or "no V8 embedded blob (Node 18 or later)")
+    if blob.exits:
+        # a direct branch out of the blob lands on original code outside any zone, which is
+        # not executable: refused here rather than a fault at run time (docs/cases.md JIT-20;
+        # none in Node 18 to 22, whose builtins reach C++ through external references)
+        raise JitError(f"the V8 blob branches directly to {blob.exits[0]:#x} outside it ({len(blob.exits)} target(s))")
+    outside = lambda ts: tuple(t for t in ts if not blob.start <= t < blob.end)  # noqa: E731
+    requesters = tuple(sorted({r.ret for r in requests if r.ret is not None}))
+    return Allowed(requesters, outside(taken_functions(a)), outside(code_labels(a)), ((blob.start, blob.end),))
+

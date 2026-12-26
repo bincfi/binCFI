@@ -18,9 +18,10 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
+from bincfi import abi
 from bincfi.elf import ElfImage
 from bincfi.jit.catalog import ENGINE_BY_NAME, listed, notes_for
-from bincfi.jit.emit import HEADER_JIT_ENGINES
+from bincfi.jit.emit import HEADER_JIT, HEADER_JIT_ENGINES
 
 JIT_DIR = "jit"
 
@@ -90,8 +91,12 @@ def with_word(data: bytearray, w: int, label: str) -> bytes:
     """A rewritten copy's bytes with its opt-in word set to `w`."""
     from bincfi.rewrite.sites import RewrittenModule
 
-    off = RewrittenModule(bytes(data), label).header_offset + HEADER_JIT_ENGINES
+    m = RewrittenModule(bytes(data), label)
+    off = m.header_offset + HEADER_JIT_ENGINES
     data[off : off + 4] = w.to_bytes(4, "little")
+    # the opt-in word is part of the jit interface: an opted-in program uses it (abi.py)
+    vec = abi.with_field(m.abi, "jit", bool(w) or m.header_u32(HEADER_JIT) != 0)
+    data[m.header_offset + abi.HEADER_ABI : m.header_offset + abi.HEADER_ABI + abi.SIZE] = vec
     return bytes(data)
 
 

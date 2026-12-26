@@ -15,8 +15,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from bincfi import store
-from bincfi.elf import ElfImage
+from bincfi import abi, store
+from bincfi.elf import ElfImage, UnsupportedBinary
 
 LOADER = Path("/lib64/ld-bincfi64.so.2")  # the instrumented loader, installed by root
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
@@ -209,38 +209,21 @@ def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_
     return dest
 
 
-def loader_is_current(dest: Path = LOADER, source: Path = SYSTEM_LOADER) -> bool:
-    """Whether `dest` exists, was made from the build of ld.so now at `source` (the rewrite
-    keeps the original's build-id note; the loader makes the same check at start-up), and has
-    the binCFI header format of this version (rewritten modules of another format are not
-    recognised by it)."""
-    if not dest.exists():
-        return False
-    if ElfImage.from_path(dest).build_id != ElfImage.from_path(source).build_id:
-        return False
-    from bincfi.rewrite.emit import FORMAT
-    from bincfi.rewrite.sites import RewrittenModule, SiteError
-
-    try:
-        return RewrittenModule.from_path(dest).format == FORMAT
-    except SiteError:
-        return False
-
-
 APT_HOOK = Path("/etc/apt/apt.conf.d/80bincfi-loader")
 _SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
 def apt_hook_text(bincfi: Path) -> str:
-    """An apt configuration file that runs `bincfi install-loader --if-stale` after every
-    dpkg run (DPkg::Post-Invoke): when an upgrade replaced the system ld.so, the loader is
-    rewritten from the new one. Cheap otherwise (two build-ids compared)."""
+    """An apt configuration file that runs `bincfi install-loader` after every dpkg run
+    (DPkg::Post-Invoke): the loader is rewritten from the system ld.so each time (about 2 s),
+    so it follows both glibc upgrades and the installed binCFI. No staleness check: one that
+    compared the ld.so build-id and the header format kept loaders whose runtime had changed."""
     if not bincfi.is_absolute() or not _SAFE_PATH.fullmatch(str(bincfi)):
         raise ValueError(f"{bincfi}: the apt hook needs an absolute path of plain characters")
     return (
-        f"// binCFI: rewrite {LOADER} again when an upgrade replaces the system ld.so\n"
+        f"// binCFI: rewrite {LOADER} from the system ld.so after every dpkg run\n"
         "// (written by `bincfi install-loader --apt-hook`; delete this file to stop it)\n"
-        f'DPkg::Post-Invoke {{ "if [ -x {bincfi} ]; then {bincfi} install-loader --if-stale || true; fi"; }};\n'
+        f'DPkg::Post-Invoke {{ "if [ -x {bincfi} ]; then {bincfi} install-loader || true; fi"; }};\n'
     )
 
 
@@ -314,8 +297,36 @@ def dependencies(program: Path, loader: Path = SYSTEM_LOADER) -> list[tuple[str,
 class AuditEntry:
     name: str
     path: Path | None
-    status: str  # "instrumented", "missing" (not in the store), "no build-id", "not found"
+    status: str  # "instrumented", "outdated" (the loader refuses the copy), "missing" (not in the store), ...
     store_path: Path | None = None
+    note: str = ""  # an instrumented copy whose interfaces are older than this binCFI's (still runs)
+
+
+def copy_refused(copy: Path) -> str:
+    """Why this binCFI's loader would refuse a rewritten file (abi.py refusal), or ""."""
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    try:
+        m = RewrittenModule.from_path(copy)
+    except (OSError, ValueError, SiteError, UnsupportedBinary) as exc:
+        return f"unreadable ({exc})"
+    return abi.refusal(m.abi, m.format) or ""
+
+
+def loader_note(loader: Path = LOADER) -> str:
+    """A note when the installed loader was made by another binCFI (abi.py made_by): it may
+    not serve the interfaces this binCFI's copies use."""
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    if not loader.exists():
+        return f"note: the binCFI loader {loader} is not installed (sudo bincfi install-loader)"
+    try:
+        made = RewrittenModule.from_path(loader).made
+    except (OSError, ValueError, SiteError, UnsupportedBinary):
+        made = None
+    if made != abi.made_by():
+        return f"note: the binCFI loader {loader} was made by {made or 'another binCFI'}, not this one: sudo bincfi install-loader"
+    return ""
 
 
 def audit(program: Path, root: Path) -> list[AuditEntry]:
@@ -330,7 +341,14 @@ def audit(program: Path, root: Path) -> list[AuditEntry]:
             entries.append(AuditEntry(name, path, "no build-id"))
             continue
         hit = store.lookup(root, path)
-        entries.append(AuditEntry(name, path, "instrumented" if hit else "missing", hit))
+        if hit is None:
+            entries.append(AuditEntry(name, path, "missing"))
+            continue
+        old, refused = store.outdated(hit), copy_refused(hit)
+        if refused:
+            entries.append(AuditEntry(name, path, "outdated", hit, refused))
+        else:
+            entries.append(AuditEntry(name, path, "instrumented", hit, f"{old}: bincfi prewarm" if old else ""))
     return entries
 
 
@@ -467,6 +485,7 @@ class PrewarmEntry:
     seconds: float = 0.0
     error: str = ""
     found: str = ""  # why discovery took it (DEP-7); empty for what the programs and manifests need
+    outdated: str = ""  # why a copy the store had is made again (store.outdated)
 
     @property
     def ok(self) -> bool:
@@ -668,6 +687,7 @@ def prewarm(
     extra: Iterable[tuple[Path, str]] = (),
     skip: Iterable[str] = (),
     dry_run: bool = False,
+    refresh: bool = False,
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
@@ -698,10 +718,11 @@ def prewarm(
             entries.append(PrewarmEntry(name, path, "no build-id", found=why))
             continue
         hit = None if force else store.lookup(root, path)
-        if hit is not None:
+        old = store.outdated(hit, refresh) if hit is not None else ""
+        if hit is not None and not old:
             entries.append(PrewarmEntry(name, path, "cached", hit, found=why))
             continue
-        entry = PrewarmEntry(name, path, "to rewrite" if dry_run else "rewritten", found=why)
+        entry = PrewarmEntry(name, path, "to rewrite" if dry_run else "rewritten", found=why, outdated=old)
         entries.append(entry)
         pending.setdefault(bid, []).append(entry)
     if "?" in found:  # discovery's limit: reported once, as a module it could not take

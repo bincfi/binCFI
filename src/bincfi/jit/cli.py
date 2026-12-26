@@ -52,6 +52,34 @@ def _status(root: Path, program: str | None) -> int:
     return 0
 
 
+def _redo_engine_copies(root: Path, program: Path) -> list[str]:
+    """Rewrite the store copies of the program's engine modules (by name) that are not engine
+    copies and that another binCFI made: made before binCFI supported their engine, they have
+    none of its entries (a libnode copy made before V8 was an engine leaves `node` stopping at
+    start-up). A copy this binCFI made stays: the module failed the engine's checks."""
+    from bincfi import abi, store
+    from bincfi.deploy import dependencies
+    from bincfi.elf import ElfImage, UnsupportedBinary
+    from bincfi.jit.catalog import listed
+    from bincfi.jit.emit import HEADER_JIT
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    redone = []
+    for _, path in [(program.name, program), *dependencies(program)]:
+        if path is None:
+            continue
+        try:
+            if listed(ElfImage.from_path(path)) is None or (copy := store.lookup(root, path)) is None:
+                continue
+            m = RewrittenModule.from_path(copy)
+            if m.header_u32(HEADER_JIT) == 0 and m.made != abi.made_by():
+                store.put(root, path)
+                redone.append(str(path))
+        except (OSError, UnsupportedBinary, ValueError, SiteError):
+            continue
+    return redone
+
+
 def cmd_jit(args: argparse.Namespace, root: Path) -> int:
     from bincfi import store
     from bincfi.cli import program_path
@@ -80,6 +108,7 @@ def cmd_jit(args: argparse.Namespace, root: Path) -> int:
         else:
             engines = sorted(set(engines) - set(args.engines)) if args.engines else []
         path = optin.write(root, program, engines)
+        redone = _redo_engine_copies(root, program) if args.action == "enable" else []
         patched = optin.apply(root, bid)
     except (OSError, UnsupportedBinary, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
@@ -89,6 +118,8 @@ def cmd_jit(args: argparse.Namespace, root: Path) -> int:
         print("  in its processes, those engines' modules may make JIT code; binCFI does not check JIT code (docs/usage.md)")
     else:
         print(f"{os.path.realpath(program)}: no JIT engine enabled")
+    for r in redone:
+        print(f"store copy of {r}: made again (an older binCFI made it before its engine was supported)")
     print(f"store copy: {patched} updated" if patched else "store copy: none yet (bincfi prewarm applies it)")
     print("  a copy made elsewhere with `bincfi rewrite -o` gets it when it is made again")
     return 0

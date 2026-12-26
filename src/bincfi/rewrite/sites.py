@@ -36,6 +36,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
+from bincfi import abi
 from bincfi.analysis.targets import BranchKind, JumpEvidence
 from bincfi.elf import ElfImage
 from bincfi.elf import constants as C
@@ -133,6 +134,11 @@ class RewrittenModule:
         if data[self.header_offset : self.header_offset + 6] != b"BINCFI":
             raise SiteError(f"{label}: bad binCFI header")
         self.format = struct.unpack_from("<I", data, self.header_offset + 8)[0]
+        # the interface vector (abi.py); none before the format that introduced it
+        at = self.header_offset + abi.HEADER_ABI
+        self.abi = bytes(data[at : at + abi.SIZE]) if self.format == abi.FORMAT else bytes(abi.SIZE)
+        made = self.image.section(abi.STAMP_SECTION)
+        self.made = data[made.offset : made.offset + made.size].rstrip(b"\0").decode(errors="replace") if made else None
         sec = self.image.section(SECTION)
         if sec is None:
             raise SiteError(f"{label}: no {SECTION} section (rewritten by an older binCFI?)")

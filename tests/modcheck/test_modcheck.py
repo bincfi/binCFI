@@ -396,6 +396,93 @@ def test_stale_loader_is_reported(progs, cfi_runtime):
     assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
 
 
+def _patch_copy(path: Path, fmt: int | None = None, **fields: int) -> None:
+    """Change a rewritten file's header format or interface versions (docs/abi.md)."""
+    import struct
+
+    from bincfi import abi
+    from bincfi.rewrite.sites import RewrittenModule
+
+    at = RewrittenModule.from_path(path).header_offset
+    data = bytearray(path.read_bytes())
+    if fmt is not None:
+        struct.pack_into("<I", data, at + 8, fmt)
+    for name, v in fields.items():
+        data[at + abi.HEADER_ABI + abi.BY_NAME[name].byte] = v
+    path.write_bytes(data)
+
+
+def test_copy_the_loader_cannot_run(progs, cfi_runtime, tmp_path):
+    """docs/abi.md: a store copy using an interface version the loader does not serve, or
+    of another header format, is ignored with a message naming what to update; the module
+    is then a store miss, handled by the mode."""
+    from bincfi import abi
+
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)
+    copy, good = store.lookup(root, progs.a), store.lookup(cfi_runtime.store, progs.a)
+    args = [progs.host, "reload", progs.a, progs.b]
+    core = abi.BY_NAME["core"]
+    cases = [
+        ({"core": core.cur + 1}, f"needs a newer loader (interface core {core.cur + 1}, this loader serves {core.min}-{core.cur}):"
+         " run `sudo bincfi install-loader`"),
+        ({"fmt": abi.FORMAT - 1}, f"rewritten for header format {abi.FORMAT - 1}, this loader reads {abi.FORMAT}: rewrite it again"),
+    ]
+    for change, says in cases:
+        shutil.copy(good, copy)
+        _patch_copy(copy, **change)
+        r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_STORE=str(root), BINCFI_UNINSTRUMENTED="deny"))
+        err = r.stderr.decode()
+        assert r.returncode == 127 and r.stdout == b"", r
+        assert f"binCFI: WARNING: store copy ignored, {says}" in err and f"the copy: {copy}" in err, err
+        assert f"binCFI: denied: not instrumented: {progs.a}" in err, err
+    shutil.copy(good, copy)  # back to the copy this binCFI made: runs
+    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_STORE=str(root), BINCFI_UNINSTRUMENTED="deny"))
+    assert (r.returncode, r.stderr) == (0, b""), r
+
+
+def test_copy_older_than_the_loader(progs, cfi_runtime, tmp_path, monkeypatch):
+    """docs/abi.md: after a breaking bump (here of core: MIN = CUR = old CUR + 1), the loader
+    refuses copies made before it and says to run prewarm."""
+    import dataclasses
+
+    from bincfi import abi
+    from bincfi.rewrite import ldso
+
+    core = abi.BY_NAME["core"]
+    bumped = tuple(dataclasses.replace(f, cur=core.cur + 1, min=core.cur + 1) if f is core else f for f in abi.FIELDS)
+    loader = tmp_path / "ld.so"
+    monkeypatch.setattr(abi, "FIELDS", bumped)
+    monkeypatch.setattr(abi, "BY_NAME", {f.name: f for f in bumped})
+    ldso.runtime_source.cache_clear()
+    try:
+        rewrite(SYSTEM_LOADER, loader)
+    finally:
+        monkeypatch.undo()
+        ldso.runtime_source.cache_clear()
+    r = subprocess.run(
+        [loader, progs.host, "reload", progs.a, progs.b], env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"), capture_output=True, timeout=60
+    )
+    err = r.stderr.decode()
+    assert r.returncode == 127 and r.stdout == b"", r
+    says = f"made by an older binCFI (interface core {core.cur}, this loader serves {core.cur + 1}-{core.cur + 1}): run `bincfi prewarm`"
+    assert f"binCFI: WARNING: store copy ignored, {says}" in err, err
+
+
+def test_program_the_loader_cannot_run(progs, cfi_runtime, short_loader_path, tmp_path):
+    """A rewritten program the kernel starts (PT_INTERP) that the loader cannot run stops
+    at once with the reason (its original code is not executable: it could not run as an
+    original either)."""
+    from bincfi import abi
+
+    exe = tmp_path / "host.cfi"
+    rewrite(progs.host, exe, interp=str(short_loader_path))
+    _patch_copy(exe, core=abi.BY_NAME["core"].cur + 1)
+    r = original(exe, "reload", progs.a, progs.b, env=cfi_runtime.env())
+    assert r.returncode == 127 and r.stdout == b"", r
+    assert b"binCFI: cannot run this program: needs a newer loader (interface core" in r.stderr, r.stderr
+
+
 @pytest.fixture
 def short_loader_path(cfi_runtime):
     """The loader under a path short enough for an in-place PT_INTERP edit (a test stand-in
@@ -537,8 +624,10 @@ def test_installed_loader(progs, cfi_runtime, tmp_path):
 
     if not deploy.LOADER.exists():
         pytest.skip(f"{deploy.LOADER} is not installed (sudo .venv/bin/bincfi install-loader)")
-    if not deploy.loader_is_current():
-        pytest.skip(f"{deploy.LOADER} was made from another glibc or by an older binCFI: install it again")
+    fresh = tmp_path / "ld.fresh"
+    rewrite(deploy.SYSTEM_LOADER, fresh)  # deterministic: the loader this tree would install
+    if fresh.read_bytes() != deploy.LOADER.read_bytes():
+        pytest.skip(f"{deploy.LOADER} was made from another glibc or binCFI: sudo .venv/bin/bincfi install-loader")
     cache = tmp_path / "cache"
     (cache / "bincfi").mkdir(parents=True)
     shutil.copytree(cfi_runtime.store, cache / "bincfi" / "store")

@@ -64,6 +64,7 @@ uses_v8:
     ret
     .cfi_endproc
     .size uses_v8, .-uses_v8
+{stub}
 
     .balign 64, 0xcc
 blob:
@@ -93,6 +94,7 @@ def libnode(
     blob_cfi=False,
     code=V8_BLOB_CODE,
     size=V8_BLOB_CODE_SIZE,
+    stub="",
 ):
     source = LIBNODE.format(
         code=code,
@@ -100,6 +102,7 @@ def libnode(
         code_accessor=code_accessor,
         size_accessor=size_accessor,
         caller=caller,
+        stub=stub,
         blob=blob,
         blob_cfi_start=".cfi_startproc" if blob_cfi else "",
         blob_cfi_end=".cfi_endproc" if blob_cfi else "",
@@ -173,3 +176,57 @@ def test_reported_by_analyze_and_rewrite(assemble, tmp_path):
     assert to_json(a)["v8_blob"]["start"] == f"{blob:#x}"
     r = rewrite(path, tmp_path / "libnode.cfi")
     assert "binCFI finds none of V8's entry points in it, so a call into it is a violation (docs/cases.md JIT-7)" in r.summary()
+
+
+def test_accessor_returning_the_blob_address(assemble):
+    # Node 20 and later: V8 links the blob as a symbol of its own and returns its address
+    path = libnode(assemble, code_accessor="    lea blob(%rip), %rax\n    ret\n")
+    found, why = blob_of(path)
+    assert found is not None and (found.start, found.end) == (symbol(path, "blob"), symbol(path, "blob_end")), why
+
+
+def test_unreachable_direct_branch_into_the_blob(assemble):
+    # static `node` builds: an `int3; jmp blob` stub outside any function, a page before the
+    # blob, that no code reaches
+    path = libnode(assemble, stub="    int3\n    jmp blob")
+    found, why = blob_of(path)
+    assert found is not None and found.start == symbol(path, "blob"), why
+    reached = libnode(assemble, stub="    int3\n    jmp blob", caller="    jmp 1f\n    ret\n1:  jmp blob")
+    found, why = blob_of(reached)
+    assert found is None and "branches to" in why
+
+
+def test_v8_engine_module(assemble):
+    # libnode: A is the functions it takes the address of, outside the blob (not its exports:
+    # docs/cases.md JIT-16); the blob is its static zone
+    from bincfi import jit
+
+    path = libnode(assemble, caller="    lea uses_v8(%rip), %rax")
+    jm, report = jit.identify(analyze(ElfImage.from_path(path)))
+    assert jm is not None and jm.engine.name == "v8", report
+    blob, blob_end = symbol(path, "blob"), symbol(path, "blob_end")
+    assert jm.zones == ((blob, blob_end),)
+    assert symbol(path, "uses_v8") in jm.entries
+    assert not {symbol(path, V8_BLOB_CODE), symbol(path, V8_BLOB_CODE_SIZE)} & set(jm.entries)
+    assert not [t for t in jm.entries if blob <= t < blob_end]
+    assert f"static zone {blob:#x}-{blob_end:#x} (64 bytes, runs natively)" in report
+
+
+def test_v8_engine_without_blob(assemble):
+    from bincfi import jit
+
+    path = libnode(assemble, caller="    lea uses_v8(%rip), %rax", code_accessor="    xor %eax, %eax\n    ret\n")
+    jm, report = jit.identify(analyze(ElfImage.from_path(path)))
+    assert jm is None and report.startswith("v8 engine not supported here (V8 embedded blob not found ("), report
+
+
+def test_v8_engine_with_a_blob_exit(assemble):
+    # docs/cases.md JIT-20: a direct branch out of the blob would land on original code outside
+    # the static zone, which is not executable: the engine is refused at rewrite time
+    from bincfi import jit
+
+    path = libnode(assemble, caller="    lea uses_v8(%rip), %rax", blob=BLOB.replace("call 1f", "call uses_v8"))
+    jm, report = jit.identify(analyze(ElfImage.from_path(path)))
+    assert jm is None, report
+    assert report.startswith("v8 engine not supported here (the V8 blob branches directly to"), report
+    assert f"{symbol(path, 'uses_v8'):#x} outside it (1 target(s))" in report

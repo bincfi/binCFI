@@ -12,6 +12,7 @@ import capstone
 import pytest
 from tests.system import system_lib
 
+from bincfi import abi
 from bincfi.analysis.module import analyze, entry_points
 from bincfi.analysis.targets import TargetClass
 from bincfi.elf import ElfImage
@@ -414,7 +415,7 @@ def test_copy_changes_only_the_entries(assemble, tmp_path):
 
     # the header names the engine and its JIT record (jit/emit.py), which names the tables
     m = RewrittenModule.from_path(out)
-    assert m.format == 11 and m.header_u32(144) == 1 and m.header_u32(148) == 0
+    assert m.format == abi.FORMAT and m.header_u32(144) == 1 and m.header_u32(148) == 0
     rec, rec_size = m.header_u32(152), m.header_u32(156)
     assert rec_size == jit.emit.RECORD_SIZE
     flags, req, req_size, ent, ent_size = struct.unpack_from("<5I", data, image.vaddr_to_offset(rec))

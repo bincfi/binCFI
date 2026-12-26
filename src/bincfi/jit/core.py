@@ -60,6 +60,7 @@ class Allowed:
     requesters: tuple[int, ...]  # return addresses of the allocation calls
     functions: tuple[int, ...]  # members of A that JIT code calls (FDE starts): entries with a gate
     labels: tuple[int, ...] = ()  # members of A that JIT code jumps to (inside a function)
+    zones: tuple[tuple[int, int], ...] = ()  # static zones: ranges of original code that run natively (C2)
 
 
 # An engine's facts: (the module's analysis, its requests of executable memory) -> Allowed;
@@ -89,6 +90,7 @@ class JitModule:
     forwarded: tuple[tuple[int, int], ...] = ()  # (T, X): T's own 2-byte jmp goes to X's entry
     unentered: tuple[tuple[int, str], ...] = ()  # labels of A left without an entry, and why
     native: tuple[int, ...] = ()  # members of A that are a lone `ret`, run natively
+    zones: tuple[tuple[int, int], ...] = ()  # static zones [lo, hi): original code run natively in opted-in processes
 
     @property
     def opened(self) -> tuple[int, ...]:

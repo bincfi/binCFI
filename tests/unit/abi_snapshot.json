@@ -1,0 +1,30 @@
+{
+  "format": 12,
+  "fields": {
+    "core": {
+      "min": 1,
+      "cur": 1,
+      "definitions": "eeede421697d9a1b"
+    },
+    "sys": {
+      "min": 1,
+      "cur": 1,
+      "definitions": "876c64bad874b396"
+    },
+    "hooks": {
+      "min": 1,
+      "cur": 1,
+      "definitions": "12295e602451d07b"
+    },
+    "ffi": {
+      "min": 1,
+      "cur": 1,
+      "definitions": "3cd469e4705eef73"
+    },
+    "jit": {
+      "min": 1,
+      "cur": 1,
+      "definitions": "43c4c2b22ce85944"
+    }
+  }
+}

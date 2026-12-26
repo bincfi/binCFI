@@ -62,7 +62,7 @@ binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64
 
 Under `BINCFI_UNINSTRUMENTED=deny`, a stale loader refuses to run anything.
 
-On distributions without apt (dnf, zypper), run `sudo bincfi install-loader --if-stale` after each glibc update; it reinstalls the loader only when the system `ld.so` has changed.
+On distributions without apt (dnf, zypper), run `sudo bincfi install-loader` after each glibc update. It always rewrites the loader (about 2 seconds), so there is nothing to check first.
 
 On Debian and Ubuntu, to reinstall it automatically after every upgrade, install an apt hook. apt runs the hook as root, so binCFI refuses to install it from an installation your user can modify. Install binCFI somewhere only root can change, then add the hook:
 
@@ -74,9 +74,9 @@ sudo /opt/bincfi/bin/bincfi install-loader --apt-hook
 
 What this does:
 
-- It writes `/etc/apt/apt.conf.d/80bincfi-loader`. After each dpkg run, the hook runs `bincfi install-loader --if-stale`, which rewrites the loader only when the system `ld.so` has changed.
+- It writes `/etc/apt/apt.conf.d/80bincfi-loader`. After each dpkg run, the hook runs `bincfi install-loader`, which rewrites the loader from the system `ld.so` (about 2 seconds).
 - To remove the hook, delete that file.
-- A `dpkg -i` run by hand bypasses apt hooks. After one, run `sudo bincfi install-loader --if-stale` yourself.
+- A `dpkg -i` run by hand bypasses apt hooks. After one, run `sudo bincfi install-loader` yourself.
 - The hook follows glibc only. After updating binCFI itself, reinstall `/opt/bincfi` and run `install-loader` again.
 
 ## 3. Protect a program and run it as usual
@@ -280,23 +280,24 @@ This applies to:
 
 **Code a program generates at run time** (JIT compilers) is refused, except from the engines below, in programs you opt in. In `deny` mode, making memory executable fails with "Permission denied" (most JITs then fall back to an interpreter, as pcre2 does). In `warn` mode it is allowed with one warning per process (`binCFI: WARNING: executable memory outside any module, CFI not enforced in it`), but generated code that returns into rewritten code crashes.
 
-**JIT engines binCFI supports: PCRE2, Python's perf trampolines and PHP 8's opcache JIT.** A program that needs one is opted in once, when you deploy it:
+**JIT engines binCFI supports: PCRE2, Python's perf trampolines, PHP 8's opcache JIT and V8 (Node.js 18 and later).** A program that needs one is opted in once, when you deploy it:
 
 ```bash
 bincfi jit enable /usr/sbin/haproxy      # its regexes use PCRE2's JIT
 bincfi jit enable /usr/bin/python3.12    # for python3 -X perf, PYTHONPERFSUPPORT=1
 bincfi jit enable /usr/sbin/php-fpm8.3   # PHP's JIT (opcache.jit) and preg_*: opcache and pcre2
+bincfi jit enable /usr/bin/node          # Node.js: V8's builtins and its JIT (v8), also with --jitless
 bincfi jit status                        # opted-in programs, and whether their store copies carry it
 bincfi jit disable /usr/sbin/haproxy
 ```
 
-The program is then launched as usual: there is no flag and no environment variable. `enable` records the choice under the store (`<store>/jit/<program path>`, kept across upgrades and prewarms) and marks the program's store copy; a copy made with `rewrite -o` carries it when it is made again. Without a name the engines are those the program loads; name one (`pcre2`, `cpython-perf`, `opcache`) for a library it loads with `dlopen`. For PHP, opt in each program that runs PHP code with the JIT on: PHP-FPM (`/usr/sbin/php-fpm8.3` on Debian and Ubuntu, `/usr/sbin/php-fpm` elsewhere), the CLI, or Apache with mod_php; and prewarm PHP's extension modules, which it loads with `dlopen` (`bincfi prewarm` finds them by discovery, or name its extension directory). PHP's JIT is off unless its configuration turns it on (`opcache.jit_buffer_size`, PHP 8.0 to 8.3; `opcache.jit`, 8.4 and later). `prewarm` and `audit` say which programs are known to need it:
+The program is then launched as usual: there is no flag and no environment variable. `enable` records the choice under the store (`<store>/jit/<program path>`, kept across upgrades and prewarms) and marks the program's store copy; a copy made with `rewrite -o` carries it when it is made again. Without a name the engines are those the program loads; name one (`pcre2`, `cpython-perf`, `opcache`, `v8`) for a library it loads with `dlopen`. For PHP, opt in each program that runs PHP code with the JIT on: PHP-FPM (`/usr/sbin/php-fpm8.3` on Debian and Ubuntu, `/usr/sbin/php-fpm` elsewhere), the CLI, or Apache with mod_php; and prewarm PHP's extension modules, which it loads with `dlopen` (`bincfi prewarm` finds them by discovery, or name its extension directory). PHP's JIT is off unless its configuration turns it on (`opcache.jit_buffer_size`, PHP 8.0 to 8.3; `opcache.jit`, 8.4 and later). `prewarm` and `audit` say which programs are known to need it:
 
 ```
 note: /usr/sbin/haproxy uses the pcre2 JIT engine; unless `bincfi jit enable /usr/sbin/haproxy`, a regex in its configuration (path_reg, map_reg, ...) is a fatal error
 ```
 
-Only the engine's own allocator may then make executable memory, and only in that program's processes: other programs keep refusing it (grep, git and GLib also load PCRE2, and fall back to its interpreter). JIT code may call only the static functions its engine hands it, and static code may enter JIT code only from the engine's library. PHP's `preg_*` works without the opt-in, 6–7 times slower, with a warning per process; with it, at full speed. Python without the opt-in: `-X perf` and `PYTHONPERFSUPPORT=1` stop it at start-up; `sys.activate_stack_trampoline("perf")` fails (CPython 3.12 raises `SystemError`) and the program goes on without trampolines. PHP's JIT without the opt-in: its memory is refused, the loader says so once, and PHP 8.0 to 8.5 stop at their first JIT code (8.6 at start-up). Node.js, Java, LuaJIT and LLVM-based JITs aren't supported. What binCFI does not check inside JIT code is listed under Limitations.
+Only the engine's own allocator may then make executable memory, and only in that program's processes: other programs keep refusing it (grep, git and GLib also load PCRE2, and fall back to its interpreter). JIT code may call only the static functions its engine hands it, and static code may enter JIT code only from the engine's library. PHP's `preg_*` works without the opt-in, 6–7 times slower, with a warning per process; with it, at full speed. Python without the opt-in: `-X perf` and `PYTHONPERFSUPPORT=1` stop it at start-up; `sys.activate_stack_trampoline("perf")` fails (CPython 3.12 raises `SystemError`) and the program goes on without trampolines. PHP's JIT without the opt-in: its memory is refused, the loader says so once, and PHP 8.0 to 8.5 stop at their first JIT code (8.6 at start-up). Node.js needs the opt-in even with `--jitless`: V8's builtins are code of its engine (they run natively in opted-in programs only); without it node stops at start-up with a CFI violation and a note. `enable` follows symbolic links (Amazon Linux's `node` is `node-18`); openSUSE's `/usr/bin/node` is a launcher that runs `node20`: opt in `/usr/bin/node20`. Node 10 and 12 are not supported (they stop at start-up), and native addons (`.node` modules) are checked as any other library. Java, LuaJIT and LLVM-based JITs aren't supported. What binCFI does not check inside JIT code is listed under Limitations.
 
 **libffi closures** (python `ctypes` callbacks, GObject introspection) work in every mode: binCFI recognises a rewritten libffi's closure trampolines and carries out what they would do without running them, so a callback is entered like any checked indirect call.
 
@@ -380,7 +381,7 @@ An override applies to the store copy of the original you name. The store copy i
 - **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by their group or by others.
-- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader` and `bincfi prewarm` your programs again. Leave out `--if-stale` here: it compares only the system `ld.so` the loader was made from and the format number, so it keeps a loader whose runtime changed within the same format.
+- **New binCFI versions** may change an interface between the loader and rewritten copies. Every copy records the version of each interface it uses, and the loader runs only copies whose versions it serves; it ignores the others with a message that says what to update ("needs a newer loader: run `sudo bincfi install-loader`", or "made by an older binCFI: run `bincfi prewarm`"). After updating binCFI, run `sudo bincfi install-loader`, then `bincfi prewarm` your programs: it remakes only the copies whose interfaces changed (after a change to the JIT interface, only JIT engines' copies). Add `--refresh` to also remake copies another binCFI made, which brings them fixes that changed no interface. `bincfi audit PROGRAM` shows copies that need prewarm, and whether the installed loader was made by this binCFI. [abi.md](abi.md) explains the rules.
 
 ## 9. Limitations (current version)
 
@@ -389,7 +390,7 @@ The system calls binCFI intercepts, and those it leaves alone, are listed in [sy
 - **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
 - **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is protected with its parent's store, but in the default mode (`warn`) and following (`follow`), since its environment has no `BINCFI_*` setting.
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
-- **Generated code** (JITs) isn't supported, except PCRE2's, Python's perf trampolines and PHP's opcache JIT in programs opted in with `bincfi jit enable` (section 5): `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
+- **Generated code** (JITs) isn't supported, except PCRE2's, Python's perf trampolines, PHP's opcache JIT and V8 (Node.js 18 and later) in programs opted in with `bincfi jit enable` (section 5); PHP's and Node's known gaps and what has not been tested are listed in [jit-status.md](jit-status.md): `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
 - **In a program opted in to a JIT engine,** binCFI checks how control enters JIT code and how it leaves, not the JIT code itself, which runs natively: its own indirect jumps and calls, its system calls, and a return to any address it computes are unchecked (a corrupted pointer it loads can reach any of binCFI's translated code; the shadow stack catches such a call at its first return). The pages of the engine's modules that hold its entries are executable in that program's processes, original code included: 4 for PCRE2, 1 for Python; for PHP most of the program's (590 of 821 pages for Ubuntu 24.04's php8.3, the VM's handlers and every function PHP's modules can hand the JIT) and of its extensions'. Python's `-X perf_jit` and its experimental JIT stay refused.
 - **Static programs** have no loader: their copy carries binCFI's runtime and runs on its own, whether started by `bincfi run`, by a protected parent or as a `rewrite -o` copy. A static program's dynamically linked children aren't followed (they run as originals).
 - **Under `bincfi run`,** the auxiliary-vector entry `AT_EXECFN` names the loader. `/proc/self/exe` names the program.
@@ -428,16 +429,16 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 
 | Command | Purpose |
 |---|---|
-| `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
+| `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover] [--refresh]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
-| `bincfi jit enable\|disable\|status [PROG] [ENGINE...]` | Let a program's JIT engines (PCRE2, Python's perf trampolines, PHP's opcache) make JIT code, or stop it. |
+| `bincfi jit enable\|disable\|status [PROG] [ENGINE...]` | Let a program's JIT engines (PCRE2, Python's perf trampolines, PHP's opcache, V8) make JIT code, or stop it. |
 | `bincfi analyze FILE [--json]` | Show the analysis only: targets by class, jump tables. |
 
 | Environment variable | Effect |
