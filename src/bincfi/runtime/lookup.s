@@ -178,7 +178,7 @@
 # A function-boundary routine (ret, plt, icall): 8(%rsp) := the translation of the target
 # found in `table`; targets outside the module go to the dispatcher in `slot`. With `jit`
 # (a JIT engine's module, for icall): runtime/jit.s BINCFI_JIT_OTHER, with the call's return
-# slot at 16(%rsp).
+# slot at 16(%rsp), and BINCFI_JIT_INSIDE for a target of its own in no table.
 .macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot, jit=0
 	.type	\name, @function
 \name:
@@ -203,7 +203,11 @@
 .endif
 	jmp	.Lbfound\@
 .Lbinside\@:
+.if \jit
+	BINCFI_JIT_INSIDE .Lbfound\@, .Lbgo\@, .Lbbad\@, 16
+.else
 	BINCFI_INSIDE \slot, .Lbbad\@
+.endif
 	jmp	.Lbfound\@
 .Lbbad\@:
 	lea	\kind(%rip), %rdi
@@ -485,7 +489,13 @@ __bincfi_ss_commit:
 .endif
 	jmp	.Ljfound\@
 .Ljinside\@:					# in a hole of this module's span (the vDSO)?
+.if \jit
+	BINCFI_JIT_INSIDE .Ljfound\@, .Ljgo\@, .Ljbad\@, 144
+.elseif \jjump
+	BINCFI_JIT_JUMP_INSIDE .Ljfound\@, .Ljgo\@, .Ljbad\@
+.else
 	BINCFI_INSIDE \slot, .Ljbad\@
+.endif
 	jmp	.Ljfound\@
 .Ljbad\@:
 	lea	\kind(%rip), %rdi

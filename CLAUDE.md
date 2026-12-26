@@ -25,13 +25,14 @@ binCFI is a new implementation, written from the published paper and this reposi
 ```
 src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
-                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, v8: each engine's facts and
+                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
                  (included by rt.c) are its runtime
 tests/unit/      unit tests
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
                  test_jit.py: JIT engines (stand-ins of PCRE2 and CPython's perf trampolines, whole process: zones, gates, opt-in, violations)
+                 test_jit_php.py, test_jit_v8.py: stand-ins of PHP (VM, opcache, extensions) and libnode (V8's blob as a static zone, wasm traps)
                  test_jit_system.py: the system's JIT engines run their JIT code (PCRE2 8/16/32 through jit_pcre2.c, grep -P;
                  CPython's perf trampolines in python3.1x and an embedder of libpython3.1x.so, running jit_cpython.py), opted in and not
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
@@ -50,6 +51,7 @@ docs/design.md   the approved design and milestone plan
 docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations, uninstall); keep it in step with the CLI
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
+docs/jit-status.md  PHP 8 and Node.js under binCFI: what is measured, known gaps, what is not measured (keep in step with the JIT work)
 docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself needs, how the distribution roots test it, version differences, M5d's glibc/libgcc anchors
 ```
 
@@ -100,7 +102,7 @@ uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rew
                                  # --exclude GLOB, --no-discover); --trace -- CMD ARGS: what a real run loads (LD_AUDIT)
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
-uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf):
+uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8):
                                  # a record under <store>/jit/ and a word in its store copy's header; launching is unchanged
 uv run scripts/coreutils_check.py   # coreutils make check, whole-process; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loader|direct|both]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after

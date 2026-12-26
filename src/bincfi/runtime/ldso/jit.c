@@ -4,10 +4,12 @@
    rt.c includes this file at its end and calls only the functions declared in its "JIT
    engines" block: when an engine module is mapped (jit_open), when a module asks for
    executable memory (jit_exec_request), when a lookup lands in a zone (jit_dispatch), when a
-   gate misses its cache (jit_gate_miss, op 9), when a zone is partly unmapped (zone_cut) and
-   when a signal handler resumes into one (jit_sigreturn). A zone is a GTT entry of kind
-   K_JIT, made only by an engine's verified allocation site in a process whose program
-   enables the engine. Everything an engine module's copy says about its engine is in its JIT
+   gate misses its cache (jit_gate_miss, op 9), when a zone is partly unmapped (zone_cut),
+   when a signal handler resumes into one (jit_sigreturn) and when a lookup lands in an engine
+   module's static zone (jit_static_dispatch). A zone is a GTT entry of kind K_JIT, made only
+   by an engine's verified allocation site in a process whose program enables the engine. A
+   static zone is a range of an engine module's own original code that its record names
+   (V8's blob): in a process whose program enables the engine it runs natively, as a zone. Everything an engine module's copy says about its engine is in its JIT
    record (jit/emit.py), which the header's jit, jit_size name. */
 
 /* The JIT record of an engine module's copy (jit/emit.py), module-relative offsets. */
@@ -15,8 +17,9 @@ struct jitrec {
     u32 flags;         /* JIT_RWX: the engine's memory may be writable and executable */
     u32 req, req_size; /* u32[]: return addresses of the engine's verified allocation calls */
     u32 ent, ent_size; /* {u32 target, gate stub}[]: the entries at its allowed targets */
+    u32 zone, zone_size; /* {u32 lo, hi}[]: static zones; absent from a record of 20 bytes */
 };
-_Static_assert(sizeof(struct jitrec) == 20, "JIT record size");
+_Static_assert(sizeof(struct jitrec) == 28, "JIT record size");
 #define JIT_RWX 1
 
 /* The per-thread header's words for the gate's cache (runtime/jit.s). */
@@ -24,6 +27,27 @@ enum { SS_ZLO = SS_JIT, SS_ZHI = SS_JIT + 8, SS_ZENG = SS_JIT + 16 };
 
 static const struct jitrec *jit_record(u64 base, const struct hdr *h) {
     return h->jit_engine && h->jit ? (const struct jitrec *)(base + h->jit) : 0;
+}
+
+/* The static zones of a module's record ({lo, hi} pairs, module-relative), and how many. */
+static const u32 *jit_zones(u64 base, const struct hdr *h, u32 *n) {
+    const struct jitrec *rec = jit_record(base, h);
+    *n = rec && h->jit_size >= sizeof *rec ? rec->zone_size / 8 : 0;
+    return *n ? (const u32 *)(base + rec->zone) : 0;
+}
+
+/* Whether a, in an engine module m, lies in one of its static zones: [*lo, *hi) then. */
+static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi) {
+    if (m->kind != K_REWRITTEN || !m->hdr || !m->engine) return 0;
+    u32 n;
+    const u32 *z = jit_zones(m->base, (const struct hdr *)(m->base + m->hdr), &n);
+    for (u32 i = 0; i < n; i++)
+        if (m->base + z[2 * i] <= a && a < m->base + z[2 * i + 1]) {
+            *lo = m->base + z[2 * i];
+            *hi = m->base + z[2 * i + 1];
+            return 1;
+        }
+    return 0;
 }
 
 /* A JIT engine's module (header h, loaded at base) in a process whose program enables the
@@ -56,6 +80,13 @@ static void jit_open(const struct state *s, u64 base, const struct hdr *h) {
         run_lo = lo;
         run_hi = hi;
     }
+    /* the static zones' pages, as their original code */
+    u32 n;
+    const u32 *z = jit_zones(base, h, &n);
+    for (u32 i = 0; i < n; i++) {
+        u64 lo = (base + z[2 * i]) & ~(u64)(PAGE - 1), hi = (base + z[2 * i + 1] + PAGE - 1) & ~(u64)(PAGE - 1);
+        sc3(SYS_mprotect, lo, hi - lo, PROT_READ | PROT_EXEC);
+    }
 }
 
 /* rt_dispatch's answer for a target in a zone (m): entered only by an engine module's indirect
@@ -67,6 +98,25 @@ static u64 jit_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller) {
     if (cls != CLS_JCALL && cls != CLS_JIJMP) return 0;
     if (!find_mod(ST(), caller, &c) || c.kind != K_REWRITTEN || c.engine != m->engine) return 0;
     return target | JIT_MARK;
+}
+
+/* rt_dispatch's answer for a target in a static zone of an engine module m: as for a zone, in
+   a process whose program enables the engine. Elsewhere the zone's pages are not executable:
+   a violation, said once with what to do (C7). */
+static u64 jit_static_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller) {
+    struct state *s = ST();
+    if (!((s->jit_engines >> (m->engine - 1)) & 1)) {
+        if (!s->jit_noted) {
+            say("note: a JIT engine's own code runs only in a program opted in to it: ",
+                "`bincfi jit enable PROGRAM` (docs/usage.md)", "");
+            struct upd u;
+            begin_update(&u);
+            s->jit_noted = 1;
+            end_update(&u);
+        }
+        return 0;
+    }
+    return jit_dispatch(m, target, cls, caller);
 }
 
 /* The engine whose verified allocation site asks for executable memory now, or 0. `site`:
@@ -174,18 +224,29 @@ static int zone_cut(struct mod *m, u64 lo, u64 hi, struct mod *right) {
 static void jit_gate_miss(u64 r, u64 engine) {
     struct mod m;
     if (!find_mod(ST(), r, &m) || m.engine != engine) return;
-    u64 lo = m.lo;
-    if (m.kind == K_REWRITTEN && m.hdr) {
+    u64 lo = m.lo, hi = m.hi;
+    if (jit_static(&m, r, &lo, &hi)) {
+        /* a static zone: its range */
+    } else if (m.kind == K_REWRITTEN && m.hdr) {
         lo = m.base + ((const struct hdr *)(m.base + m.hdr))->segment;
         if (r < lo) return; /* the module's original code */
     } else if (m.kind != K_JIT) {
         return;
     }
     gs_set(SS_ZLO, lo);
-    gs_set(SS_ZHI, m.hi);
+    gs_set(SS_ZHI, hi);
     gs_set(SS_ZENG, engine);
 }
 
-/* A signal handler changed the resume RIP to an address in a zone: no supported engine does
-   it (rt.c rt_sigreturn_fix). */
-__attribute__((noreturn)) static void jit_sigreturn(u64 rip) { violation("rt_sigreturn", " into JIT code", rip); }
+/* A signal handler changed the resume RIP to `rip`, in a zone or a static zone of module m
+   (rt.c rt_sigreturn_fix): it resumes there only if the signal stopped the code of a zone of
+   the same engine, dynamic or static, at `shown` (C5: V8's handler sends a WebAssembly
+   out-of-bounds trap to its landing pad, in the trapping JIT code up to V8 11 and a builtin of
+   the blob since V8 12; docs/cases.md JIT-17). The handler gains nothing JIT code could not do:
+   it moves from code of the engine to code of the engine. Anything else is a violation. */
+static void jit_sigreturn(const struct mod *m, u64 rip, u64 shown) {
+    struct mod f;
+    u64 lo, hi;
+    if (find_mod(ST(), shown, &f) && f.engine == m->engine && (f.kind == K_JIT || jit_static(&f, shown, &lo, &hi))) return;
+    violation("rt_sigreturn", " into JIT code", rip);
+}

@@ -54,6 +54,22 @@
 	jmp	\go
 .endm
 
+# A routine's target inside this engine module's span that is in none of its tables (%rax
+# module-relative): the module's static zone (rt.c rt_dispatch -> runtime/ldso/jit.c: V8's
+# blob, entered by the module's own calls and jumps), converted as a zone of another module
+# is; anything else as lookup.s BINCFI_INSIDE (a hole of the span: the vDSO).
+.macro BINCFI_JIT_INSIDE found, go, bad, slot
+	lea	__bincfi_base(%rip), %rcx
+	add	%rcx, %rax
+	BINCFI_JIT_OTHER \found, \go, \bad, \slot
+.endm
+
+.macro BINCFI_JIT_JUMP_INSIDE found, go, bad
+	lea	__bincfi_base(%rip), %rcx
+	add	%rcx, %rax
+	BINCFI_JIT_JUMP \found, \go, \bad
+.endm
+
 # The gate and its slow check (op 9 of the shadow stack hooks, rt.c -> runtime/ldso/jit.c).
 .macro BINCFI_JIT_ROUTINES
 	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# %rdi = R, %rsi = engine

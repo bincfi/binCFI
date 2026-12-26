@@ -191,7 +191,9 @@ static u64 jit_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
 static int jit_exec_request(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u64 site, i64 *r);
 static int zone_cut(struct mod *m, u64 lo, u64 hi, struct mod *right);
 static void jit_gate_miss(u64 r, u64 engine);
-__attribute__((noreturn)) static void jit_sigreturn(u64 rip);
+static void jit_sigreturn(const struct mod *m, u64 rip, u64 shown);
+static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi);
+static u64 jit_static_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
    lock, but since M5 any thread's mmap, mprotect and munmap can update the GTT). */
@@ -674,6 +676,8 @@ HID u64 rt_dispatch(u64 target, i64 cls, u64 *r10, u64 caller) {
     struct mod m;
     if (!find_mod(ST(), target, &m)) return 0; /* not in any module: heap, stack, unmapped */
     if (m.kind == K_JIT) return jit_dispatch(&m, target, cls, caller);
+    u64 zlo, zhi;
+    if (jit_static(&m, target, &zlo, &zhi)) return jit_static_dispatch(&m, target, cls, caller);
     if (cls == CLS_JCALL) cls = CLS_CALL;
     if (cls == CLS_JIJMP) cls = CLS_IJMP;
     if (m.kind == K_ORIGINAL || m.kind == K_ANON) return target; /* not instrumented; reported when mapped */
@@ -2201,7 +2205,11 @@ HID void rt_sigreturn_fix(u64 *uc) {
         return;
     }
     if (found && (m.kind == K_ORIGINAL || m.kind == K_ANON)) return;
-    if (found && m.kind == K_JIT) jit_sigreturn(*rip);
+    u64 zlo, zhi;
+    if (found && (m.kind == K_JIT || jit_static(&m, *rip, &zlo, &zhi))) {
+        jit_sigreturn(&m, *rip, shown);
+        return;
+    }
     if (!found || m.kind != K_REWRITTEN) violation("rt_sigreturn", " to an address outside every module's code", *rip);
     if (m.hdr && *rip - m.base >= ((const struct hdr *)(m.base + m.hdr))->segment)
         violation("rt_sigreturn", " to a translated address the kernel did not save", *rip);

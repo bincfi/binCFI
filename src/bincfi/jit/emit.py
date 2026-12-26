@@ -16,6 +16,9 @@
                              forwarded target, whose own short jump runs natively, and for
                              a lone return. The runtime opens the pages these addresses are
                              on.)
+    20  u32 zone, zone_size  ({u32 lo, u32 hi}: static zones, original code that runs natively
+                             in opted-in processes, V8's blob (C2); a record of 20 bytes has
+                             none)
   read by runtime/ldso/jit.c.
 """
 
@@ -28,7 +31,7 @@ from bincfi.jit.core import JitModule
 
 HEADER_JIT = 144  # the JIT fields' offset in the binCFI header (rewrite/emit.py)
 HEADER_JIT_ENGINES = HEADER_JIT + 4  # the program's opt-in word (jit/optin.py)
-RECORD_SIZE = 20
+RECORD_SIZE = 28
 RECORD_RWX = 1
 
 
@@ -91,6 +94,7 @@ def tables(jm: JitModule | None) -> list[str]:
         f"\t.long {RECORD_RWX if jm.engine.rwx else 0}",
         "\t.long __bincfi_jitreq-__bincfi_base, __bincfi_jitreq_end-__bincfi_jitreq",
         "\t.long __bincfi_jitent-__bincfi_base, __bincfi_jitent_end-__bincfi_jitent",
+        "\t.long __bincfi_jitzone-__bincfi_base, __bincfi_jitzone_end-__bincfi_jitzone",
         "__bincfi_jitrec_end:",
         "__bincfi_jitreq:",
     ]
@@ -98,5 +102,7 @@ def tables(jm: JitModule | None) -> list[str]:
     out += ["__bincfi_jitreq_end:", "__bincfi_jitent:"]
     dest = entry_symbols(jm)
     out += [f"\t.long {t:#x}, " + (f"{dest[t]}-__bincfi_base" if t in dest else "0") for t in jm.opened]
-    out.append("__bincfi_jitent_end:")
+    out += ["__bincfi_jitent_end:", "__bincfi_jitzone:"]
+    out += [f"\t.long {lo:#x}, {hi:#x}" for lo, hi in jm.zones]
+    out.append("__bincfi_jitzone_end:")
     return out

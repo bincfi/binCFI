@@ -62,7 +62,7 @@ def identify(a) -> tuple[JitModule | None, str | None]:
     except JitError as e:
         return None, f"{engine.name} engine not supported here ({e}); its JIT stays denied"
     functions, labels, forwarded, unentered = ep.functions, ep.labels, ep.forwarded, ep.unentered
-    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, unentered, ep.native)
+    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, unentered, ep.native, tuple(allowed.zones))
     n = len(functions) + len(labels)
     sites = f"{len(jm.requesters)} allocation site{'s' if len(jm.requesters) != 1 else ''}"
     line = f"{engine.name} engine: {n} entries on {len(jm.pages)} pages, {sites}"
@@ -72,6 +72,8 @@ def identify(a) -> tuple[JitModule | None, str | None]:
         line += f"; {len(forwarded)} forwarded by their own jump"
     if ep.native:
         line += f"; {len(ep.native)} lone returns run natively"
+    for lo, hi in jm.zones:
+        line += f"; static zone {lo:#x}-{hi:#x} ({hi - lo} bytes, runs natively)"
     if unentered:
         t, why = unentered[0]
         line += f"; {len(unentered)} labels without an entry (JIT code reaching one faults; {t:#x}: {why})"
@@ -95,7 +97,7 @@ def plan(a, runtime: bool = False) -> Plan:
         requests = request_summary(exec_requests(a))
         if requests:
             lines.append(f"{requests}; no JIT engine binCFI supports: denied at run time")
-    blob = v8.rewrite_line(a)
+    blob = v8.rewrite_line(a) if jm is None else None  # an engine module's line says it
     if blob:
         lines.append(blob)
     return Plan(jm, tuple(lines))
