@@ -257,6 +257,55 @@ switch_dispatch:
     assert set(jt.targets) == cases(img) and a.branches[site] is BranchKind.JTAB
 
 
+@pytest.mark.parametrize(
+    "store, between, reload, resolved",
+    [
+        ("mov %rax, 0x18(%rsp)", "", "mov 0x18(%rsp), %rsi", True),  # libbrotlidec 1.1.0 (Debian 13)
+        ("mov %rax, -0x28(%rbp)", "", "mov -0x28(%rbp), %rsi", True),
+        ("mov %rax, 0x18(%rsp)", "push %rdx\n    pop %rdx", "mov 0x18(%rsp), %rsi", False),  # the slot moved
+        ("mov %rax, 0x18(%rsp)", "", "mov 0x20(%rsp), %rsi", False),  # another slot
+    ],
+)
+def test_table_base_reloaded_from_its_spill_slot(assemble, store, between, reload, resolved):
+    """docs/cases.md JT-20: Brotli's decoder (libbrotlidec.so.1.1.0, Debian 13) computes its
+    state machine's table base, spills it, checks the state in memory (`cmpl $0x1a,(%rbx);
+    ja`), then reloads the base and the state and dispatches. The reload stands for the slot
+    until the store; a slot whose base register changed in between is unknown."""
+    src = (
+        "    .text\n"
+        + labels("switch_dispatch", "case0", "case1", "case2", "case3")
+        + FUNC.format("f_decode")
+        + f"""
+    push %rbp
+    mov %rsp, %rbp
+    sub $0x40, %rsp
+    lea .Lsw(%rip), %rax
+    {store}
+    addq $1, (%r15)
+    {between}
+1:  cmpl $3, (%rbx)
+    ja 1b
+    {reload}
+    mov (%rbx), %eax
+    movslq (%rsi,%rax,4), %rax
+    add %rsi, %rax
+switch_dispatch:
+    notrack jmp *%rax
+"""
+        + CASES
+        + END
+        + REL_TABLE.format(".Lsw")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    img = a.image
+    site = sym(img, "switch_dispatch")
+    tables = [jt for jt in a.jump_tables if jt.site == site]
+    if resolved:
+        assert len(tables) == 1 and set(tables[0].targets) == cases(img) and a.branches[site] is BranchKind.JTAB
+    else:
+        assert not tables and a.branches[site] is not BranchKind.JTAB
+
+
 def test_jump_through_the_register_a_table_set(assemble):
     """docs/cases.md JT-16: glibc 2.28 to 2.35's __memmove_ssse3 enters each shl_N block
     through a table with %r9 = the block's own address, adds the offset of the block's loop

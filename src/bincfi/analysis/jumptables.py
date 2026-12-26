@@ -37,6 +37,7 @@ MAX_BLOCKS = 256  # entries for the CE2 + s*Ind form
 FLAG_NEUTRAL = frozenset({"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "nop", "endbr64"})
 FLAG_NEUTRAL_GAP = 4
 BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form resolves
+SPILL_SEARCH = 16  # instructions to walk back from a reload to its store (JT-20)
 
 CALLER_SAVED = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
 CALLEE_SAVED = frozenset({"rbx", "rbp", "r12", "r13", "r14", "r15"})
@@ -182,6 +183,26 @@ def _implicit_writes(insn: Insn) -> set[str]:
     return set()
 
 
+# A stack slot as a variable of the walk: `slot:rsp+0x18`. A table base the compiler spilled
+# and reloads before the dispatch (`lea table(%rip),%rax; mov %rax,0x18(%rsp); ...; mov
+# 0x18(%rsp),%rsi`) is used twice, as the addend and in the entry's address, and an
+# expression holds one memory term: the reload stands for the slot until the walk reaches
+# the store (docs/cases.md JT-20).
+SLOT = "slot:"
+
+
+def _slot_name(addr: Lin | None) -> str | None:
+    """The variable for an 8-byte stack slot at `addr`: %rsp or %rbp plus a constant."""
+    if addr is None or addr.mem is not None or len(addr.terms) != 1:
+        return None
+    ((v, k),) = addr.terms
+    return f"{SLOT}{v}{_signed(addr.const):+#x}" if v in ("rsp", "rbp") and k == 1 else None
+
+
+def _slot_base(name: str) -> str:
+    return name[len(SLOT) : len(SLOT) + 3]
+
+
 def _dest(insn: Insn) -> str | None:
     if insn.mnemonic in ("cmp", "test", "push", ".byte", "bt") or insn.mnemonic.startswith("scas") or insn.flow is not Flow.NONE:
         return None
@@ -271,6 +292,14 @@ class _State:
     # (register, bound): `mov %ebx,%r8d; cmp $16,%ebx; ja; ... (%rdx,%r8,4)` bounds the index
     # once the walk reaches the copy that links the two.
     candidates: frozenset[tuple[str, int]] = frozenset()
+    # the depth by which the store of a reloaded slot must be found (JT-20): a path that
+    # reloads a register far from where it is defined ends there, as it did before, rather
+    # than spend the site's steps (a dispatch whose base is reloaded on many paths: JT-20)
+    slot_until: int | None = None
+    # the path went through a reload: its states are kept apart from the others in the walk's
+    # deduplication, so one that reaches a point deeper cannot stand in for a path that never
+    # reloaded (whose window then ends further back; a table lost that way is in JT-20)
+    spilled: bool = False
 
 
 @dataclass
@@ -466,6 +495,25 @@ class Walker:
                     expr = Lin(expr.const, expr.terms, None).plus(Lin.var(src))
                     if expr is None:
                         return None
+        slots = {v for v in expr.all_vars() if v.startswith(SLOT)}
+        if slots:
+            # a store of a register to the slot defines it; a change of its base ends it
+            ops = _operands(insn)
+            if insn.mnemonic == "mov" and insn.mem is not None and insn.mem.size == 8 and len(ops) == 2 and "[" in ops[0] and ops[1] in insn.reg_ops:
+                name, src = _slot_name(_mem_lin(insn)), reg64(ops[1])
+                if name in slots and src in _GPR:
+                    expr = expr.subst(name, Lin.var(src))
+                    if expr is None:
+                        return None
+                    slots.discard(name)
+            for name in slots:
+                base = _slot_base(name)
+                if _dest(insn) == base or base in self._writes(insn) or insn.mnemonic in ("push", "pop", "leave", "enter"):
+                    tok = f"?{name}@{insn.addr:x}"
+                    expr = expr.subst(name, Lin.var(tok))
+                    if expr is None:
+                        return None
+                    unknowns |= {tok}
         d = _dest(insn)
         if d is not None:
             ops = _operands(insn)
@@ -519,14 +567,24 @@ class Walker:
                     sext |= {src_reg or "rax"}
                 elif widened and insn.mnemonic == "mov" and src_reg:
                     sext |= {src_reg}
-                expr = expr.subst(d, value)
-                if expr is None:
+                new = expr.subst(d, value)
+                slot = _slot_name(value.mem.addr) if value.mem is not None and value.mem.size == 8 and not value.mem.signed else None
+                if new is None and slot is not None and value == Lin(0, frozenset(), value.mem):
+                    new = expr.subst(d, Lin.var(slot))  # a reload of a spilled value (JT-20)
+                if new is None:
                     return None
+                expr = new
         if expr.mem is not None:
             # A scaled register in a load address is the index (also when the scaling was
             # done by an earlier `lea rdx, [rax*4]`): make it an unknown here.
             expr, unknowns, aliases = self._freeze_index(expr, insn.addr, unknowns, aliases)
-        return _State(st.pos, expr, st.depth + 1, unknowns, aliases, bound, st.pending, st.search_left, sext, candidates)
+        slot_until, spilled = None, st.spilled
+        if any(v.startswith(SLOT) for v in expr.all_vars()):
+            slot_until = st.slot_until if st.slot_until is not None else st.depth + 1 + SPILL_SEARCH
+            spilled = True
+            if st.depth + 1 > slot_until:
+                return None
+        return _State(st.pos, expr, st.depth + 1, unknowns, aliases, bound, st.pending, st.search_left, sext, candidates, slot_until, spilled)
 
     def _const_reg(self, pos: int, reg: str) -> int | None:
         """The constant that `reg` holds just before instruction `pos`, looked up far back
@@ -689,7 +747,7 @@ class Walker:
                 nxt.pos = p
                 if nxt.pending is not None:
                     nxt.search_left -= 1
-                key = (p, nxt.expr, nxt.bound, nxt.pending, nxt.aliases, nxt.sext, nxt.candidates)
+                key = (p, nxt.expr, nxt.bound, nxt.pending, nxt.aliases, nxt.sext, nxt.candidates, nxt.spilled)
                 if key in seen:
                     continue
                 seen.add(key)

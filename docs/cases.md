@@ -539,6 +539,45 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `movsq`, `rep cmpsb`, `repne scasb` failed before; `rep stosq` guards the other direction).
 - **Commit:** the commit "Analysis: string instructions write only their own registers (JT-19)".
 
+### JT-20 A table base spilled to the stack and reloaded before the dispatch (Brotli)
+- **Transfer:** a switch's jump table (`mov 0x18(%rsp),%rsi; mov (%rbx),%eax; movslq
+  (%rsi,%rax,4),%rax; add %rsi,%rax; notrack jmp *%rax`), analysis/jumptables.py `_step`.
+- **Where:** Brotli 1.1.0's decoder (`libbrotlidec.so.1.1.0`, Debian 13; the dispatch at
+  0x685e in `BrotliDecoderDecompressStream`), the state machine of every brotli
+  decompression: Node 20's `zlib.brotliDecompress*` (13 of Node's `test-zlib*` tests stopped
+  under binCFI with "CFI violation: ijmp at … to …"), and any other program that decodes
+  brotli with that library (Debian's libcurl links it, for `Content-Encoding: br`).
+- **Shape:** GCC computes the table's base (`lea 0x2933(%rip),%rax`), spills it (`mov
+  %rax,0x18(%rsp)`), checks the state in memory (`cmpl $0x1a,(%rbx); ja`), then reloads the
+  base into %rsi and the state into %eax and dispatches. %rsi is used twice: as the addend
+  and in the entry's address.
+- **Symptom:** the backward walk substitutes the reload `mov 0x18(%rsp),%rsi` as a memory
+  term; an expression holds one, and the entry load is already one, so the walk gave up: the
+  table was not resolved and its 27 cases were in no target class.
+- **Fix:** when that substitution fails and the value is an 8-byte load from %rsp or %rbp
+  plus a constant, the register stands for the slot (`slot:rsp+0x18`) from there on; a store
+  of a register to the same slot further back replaces it with that register. If the slot's
+  base register changes in between (`push`, `pop`, `sub $n,%rsp`, `leave`), the slot is
+  unknown and the walk gives up as before. The store must come within 16 instructions of the
+  reload (as the bound search's 16), and a path that went through a reload is kept apart in
+  the walk's deduplication: arriving deeper at a point a path without reload also reaches,
+  it would stand in for that path, whose window then ended elsewhere. A first version
+  without that lost a table: PHP 8.2's opcache dispatch on openSUSE Leap 15.6 (`php`
+  0x71f8f2, 134 targets, its base in %r11 reloaded on many paths), found by the JIT system
+  tests in the roots.
+- **Why:** a spill slot is the compiler's own temporary: the last store on the path is the
+  value reloaded (the same assumption as the existing spill of a loaded entry). Only a walk
+  that gave up before is affected. `compare_analysis.py`, no table losing a target: on 88
+  modules (the brotli libraries of all 29 roots, Ubuntu 24.04's libnode, libc, libstdc++,
+  python3.12, perl, libz, libcrypto, sqlite, glib, ICU, gdb, vim, git and bash) only Debian 13's
+  libbrotlidec gains this table (27 targets); on 162 more (every root's PHP programs,
+  opcache.so and libonig, every libnode and `node` program, the brotli libraries again) only
+  openSUSE Leap 15.6's `node20` gains the same table (its Brotli is linked in). Then Node 20's
+  `test-zlib*` tests pass under binCFI on Debian 13.
+- **Test:** `test_targets::test_table_base_reloaded_from_its_spill_slot` (an %rsp and an %rbp
+  slot fail without the fix; a `push`/`pop` in between and another slot stay unresolved).
+- **Commit:** the commit "Analysis: a table base reloaded from its spill slot (JT-20)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
