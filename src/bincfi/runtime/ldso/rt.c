@@ -69,7 +69,13 @@ enum { AT_PHDR = 3, AT_PHNUM = 5, AT_BASE = 7, AT_ENTRY = 9, AT_SECURE = 23, AT_
 enum { PT_LOAD = 1, PT_NOTE = 4, PT_PHDR = 6, PT_BINCFI = 0x62434649 };
 enum { PAGE = 4096 };
 
-#define FORMAT 11
+/* The header format and the interface versions this loader serves: from abi.py, as -D flags
+   (rewrite/ldso.py; docs/abi.md). */
+#if !defined(FORMAT) || !defined(ABI_CUR) || !defined(ABI_MIN) || !defined(ABI_NAMES)
+#error "FORMAT, ABI_CUR, ABI_MIN and ABI_NAMES come from abi.py (rewrite/ldso.py)"
+#endif
+#define STR_(x) #x
+#define STR(x) STR_(x)
 #define FLAG_STATIC 4 /* header flags: a static program carrying this runtime (rewrite/ldso.py) */
 #define FLAG_FFI 8    /* header flags: libffi, closure entries in ffi[] (rewrite/libffi.py) */
 #define FLAG_DEBUG 32 /* header flags: this runtime honours BINCFI_DEBUG_SS */
@@ -77,7 +83,7 @@ enum { PAGE = 4096 };
 #define MAP_FFI 0x1000000 /* mmap flags bit libffi's copy sets on its requests (rewrite/libffi.py) */
 #define STATE_MAGIC 0x5254494643424eUL /* "NBCFITR" */
 
-/* The binCFI header of a rewritten module (rewrite/emit.py, format 11). */
+/* The binCFI header of a rewritten module (rewrite/emit.py; abi.py FORMAT). */
 struct hdr {
     char magic[8];
     u32 format, flags;
@@ -96,8 +102,26 @@ struct hdr {
     u32 jit_engine;    /* the JIT engine this module belongs to, 0 for none (jit.c) */
     u32 jit_engines;   /* a program's opt-in: bit id-1 per engine it enables (`bincfi jit enable`) */
     u32 jit, jit_size; /* the module's JIT record (jit.c struct jitrec), 0 for none */
+    u8 abi[8];         /* the interface vector: the version of each interface it uses, 0: unused (abi.py) */
 };
-_Static_assert(sizeof(struct hdr) == 160, "binCFI header size");
+_Static_assert(sizeof(struct hdr) == 168, "binCFI header size");
+
+/* The interface versions this loader serves, [abi_min, abi_cur] per byte of the vector, and
+   their names (abi.py, docs/abi.md). A byte with no field here has the range [1, 0]. */
+static const u8 abi_cur[8] = {ABI_CUR};
+static const u8 abi_min[8] = {ABI_MIN};
+static const char abi_names[8][8] = {ABI_NAMES};
+
+/* 0 if this loader serves every interface the vector uses, else 1 + the byte of the first it
+   does not serve; *older: the copy's version is below the range (abi.py refusal). */
+static int abi_refused(const u8 *abi, int *older) {
+    for (int i = 0; i < 8; i++) {
+        if (!abi[i]) continue;
+        if (abi[i] < abi_min[i]) return *older = 1, i + 1;
+        if (abi[i] > abi_cur[i]) return *older = 0, i + 1;
+    }
+    return 0;
+}
 
 /* A generic-hook `syscall` site (rewrite/emit.py, the system-call site table), module offsets:
    the site, its translation, the return address of its call to __bincfi_syscall, and the
@@ -146,7 +170,8 @@ struct fdent {
     i32 fd, kind, registered, nload;
     u64 base, hdr_vaddr;
     struct load load[MAXLOADS];
-    struct hdr hdr; /* K_REWRITTEN */
+    struct hdr hdr; /* K_REWRITTEN; also when incompatible */
+    i32 incompatible;  /* a binCFI header of another format, or interfaces this loader does not serve */
     char path[MAXPATH];
 };
 
@@ -373,6 +398,37 @@ static void say(const char *a, const char *b, const char *c) { message(0, a, b, 
 
 /* A message before the process exits: also on fd 2, unless BINCFI_LOG names a file. */
 static void say_fatal(const char *a, const char *b, const char *c) { message(1, a, b, c); }
+
+static u64 cat_u32(char *buf, u64 len, u64 cap, u32 v) {
+    char num[12];
+    int k = sizeof num - 1;
+    num[k] = 0;
+    do num[--k] = (char)('0' + v % 10); while ((v /= 10) && k > 0);
+    return cat(buf, len, cap, num + k);
+}
+
+/* Why a file with a binCFI header is not run as rewritten (read_elf's incompatible), in the
+   words of abi.py's refusal: which side to update. */
+static void incompat_why(const struct hdr *h, char *buf, u64 cap) {
+    int older = 0, i = h->format == FORMAT ? abi_refused(h->abi, &older) : 0;
+    u64 n;
+    if (!i) {
+        n = cat(buf, 0, cap, "rewritten for header format ");
+        n = cat_u32(buf, n, cap, h->format);
+        cat(buf, n, cap, ", this loader reads " STR(FORMAT) ": rewrite it again (bincfi prewarm)");
+        return;
+    }
+    i--;
+    n = cat(buf, 0, cap, older ? "made by an older binCFI (interface " : "needs a newer loader (interface ");
+    n = cat(buf, n, cap, abi_names[i]);
+    n = cat(buf, n, cap, " ");
+    n = cat_u32(buf, n, cap, h->abi[i]);
+    n = cat(buf, n, cap, ", this loader serves ");
+    n = cat_u32(buf, n, cap, abi_min[i]);
+    n = cat(buf, n, cap, "-");
+    n = cat_u32(buf, n, cap, abi_cur[i]);
+    cat(buf, n, cap, older ? "): run `bincfi prewarm`" : "): run `sudo bincfi install-loader`");
+}
 
 /* Debug loaders' reports (BINCFI_DEBUG_SS, tests only): always on fd 2. */
 static void say_debug(const char *a, const char *b, const char *c) {
@@ -706,6 +762,7 @@ static int read_elf(i64 fd, struct fdent *e, u8 *bid, i32 *bidlen) {
     if (pread(fd, ph, (u64)phnum * 56, rd64(eh + 32)) != (i64)phnum * 56) return 0;
     e->nload = 0;
     e->kind = K_ORIGINAL;
+    e->incompatible = 0;
     for (u32 i = 0; i < phnum; i++) {
         const u8 *p = ph + i * 56;
         u32 pt = rd32(p);
@@ -716,11 +773,18 @@ static int read_elf(i64 fd, struct fdent *e, u8 *bid, i32 *bidlen) {
             l->vaddr = vaddr;
             l->filesz = filesz;
             l->memsz = memsz;
-        } else if (pt == PT_BINCFI && filesz >= sizeof(struct hdr)) {
-            if (pread(fd, &e->hdr, sizeof e->hdr, off) == sizeof e->hdr && prefix(e->hdr.magic, "BINCFI") &&
-                e->hdr.format == FORMAT) {
-                e->kind = K_REWRITTEN;
-                e->hdr_vaddr = vaddr;
+        } else if (pt == PT_BINCFI && filesz >= 16) {
+            /* an older format's header may be shorter: magic and format first */
+            u64 len = filesz < sizeof(struct hdr) ? filesz : sizeof(struct hdr);
+            int older;
+            memset(&e->hdr, 0, sizeof e->hdr);
+            if (pread(fd, &e->hdr, len, off) == (i64)len && prefix(e->hdr.magic, "BINCFI")) {
+                if (e->hdr.format == FORMAT && len == sizeof(struct hdr) && !abi_refused(e->hdr.abi, &older)) {
+                    e->kind = K_REWRITTEN;
+                    e->hdr_vaddr = vaddr;
+                } else {
+                    e->incompatible = 1; /* rewritten, by a binCFI this loader cannot run (docs/abi.md) */
+                }
             }
         } else if (pt == PT_NOTE && filesz <= 2048 && !*bidlen) {
             u8 notes[2048];
@@ -762,7 +826,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     }
     name[k] = 0;
     u64 n = cat(path, 0, 640, s->store);
-    n = cat(path, n, 640, "/f11/");
+    n = cat(path, n, 640, "/f" STR(FORMAT) "/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
@@ -777,7 +841,16 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
         sc1(SYS_close, sfd);
         return -1;
     }
-    if (!read_elf(sfd, se, sbid, &sbidlen) || se->kind != K_REWRITTEN || sbidlen != bidlen) {
+    int elf = read_elf(sfd, se, sbid, &sbidlen);
+    if (elf && se->incompatible) {
+        char why[200];
+        incompat_why(&se->hdr, why, sizeof why);
+        say("WARNING: store copy ignored, ", why, "");
+        say("  the copy: ", path, "");
+        sc1(SYS_close, sfd);
+        return -1;
+    }
+    if (!elf || se->kind != K_REWRITTEN || sbidlen != bidlen) {
         say("WARNING: stale or broken store file ignored: ", path, "");
         sc1(SYS_close, sfd);
         return -1;
@@ -805,6 +878,7 @@ static int swap_in(struct state *s, i64 fd, i64 flags, const u8 *bid, i32 bidlen
     }
     sc1(SYS_close, sfd);
     e->kind = K_REWRITTEN;
+    e->incompatible = 0;
     e->nload = se.nload;
     memcpy(e->load, se.load, sizeof se.load);
     e->hdr = se.hdr;
@@ -947,6 +1021,18 @@ static void reserve_gaps(u64 *lo, u64 *hi, u32 n) {
 }
 
 static void report_original(struct state *s, const struct fdent *e) {
+    if (e->incompatible) { /* a rewritten file this loader cannot run: say which side to update */
+        char why[200];
+        incompat_why(&e->hdr, why, sizeof why);
+        if (s->mode == MODE_DENY) {
+            say_fatal("denied: ", e->path, "");
+            say_fatal("  ", why, "");
+            sc1(SYS_exit_group, 127);
+        }
+        say("WARNING: not run as rewritten: ", e->path, "");
+        say("  ", why, "");
+        return;
+    }
     if (s->mode == MODE_DENY) {
         say_fatal("denied: not instrumented: ", e->path, "");
         sc1(SYS_exit_group, 127);
@@ -2391,7 +2477,17 @@ static void register_mapped(struct state *s, u64 base, const u8 *ph, u64 phnum, 
             if (vaddr + memsz > hi) hi = vaddr + memsz;
         } else if (pt == PT_BINCFI) {
             h = (const struct hdr *)(base + vaddr);
-            if (!prefix(h->magic, "BINCFI") || h->format != FORMAT) h = 0;
+            int older;
+            if (!prefix(h->magic, "BINCFI")) {
+                h = 0;
+            } else if (h->format != FORMAT || abi_refused(h->abi, &older)) {
+                /* the program (the kernel mapped it) was rewritten by a binCFI this loader
+                   cannot run: its original code is not executable, so it cannot run at all */
+                char why[200];
+                incompat_why(h, why, sizeof why);
+                say_fatal("cannot run this program: ", why, "");
+                sc1(SYS_exit_group, 127);
+            }
         }
     }
     if (hi == 0) return;

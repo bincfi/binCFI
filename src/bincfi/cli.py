@@ -170,8 +170,9 @@ def cmd_store(args: argparse.Namespace) -> int:
         try:
             if args.action == "put":
                 hit = store.lookup(root, f) if not args.force else None
-                path = hit or store.put(root, f, loader=args.loader)
-                print(f"{f}: {'already in the store' if hit else 'rewritten'}: {path}")
+                old = store.outdated(hit) if hit else ""  # interfaces older than this binCFI's (abi.py)
+                path = hit if hit and not old else store.put(root, f, loader=args.loader)
+                print(f"{f}: {'already in the store' if hit and not old else 'rewritten'}: {path}" + (f" (was: {old})" if old else ""))
             else:  # path
                 hit = store.lookup(root, f)
                 print(f"{f}: {hit if hit else 'not in the store'}")
@@ -198,6 +199,11 @@ def cmd_sites(args: argparse.Namespace) -> int:
         + ", ".join(f"{k} {n}" for k, n in sorted(counts.items()))
         + f"), {module.relaxed_count} relaxed"
     )
+    from bincfi import abi
+
+    why = abi.refusal(module.abi, module.format)
+    print(f"  header format {module.format}, interfaces {abi.describe(module.abi)}; made by {module.made or 'an older binCFI'}"
+          + (f"; this binCFI's loader: {why}" if why else ""))
     for s in module.sites:
         if (args.all or s.kind in RELAXABLE) and (args.site is None or s.site == args.site):
             print("  " + describe(s))
@@ -285,12 +291,15 @@ def cmd_audit(args: argparse.Namespace) -> int:
     entries = [e for prog in runs or [program] for e in deploy.audit(prog, root)]
     width = max(len(e.name) for e in entries)
     for e in entries:
-        print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}")
+        note = f"  ({e.note})" if e.note else ""
+        print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}{note}")
     loader_ok = deploy.LOADER.exists()
     print(f"loader {deploy.LOADER}: {'installed' if loader_ok else 'not installed'}; store {root}")
+    if loader_ok and (note := deploy.loader_note()):
+        print(note)
     missing = [e for e in entries if e.status != "instrumented"]
     if missing:
-        print(f"{len(missing)} of {len(entries)} modules would run uninstrumented (bincfi store put <file>)")
+        print(f"{len(missing)} of {len(entries)} modules would run uninstrumented (bincfi prewarm {args.program})")
     from bincfi.jit import optin
 
     engines = optin.read(root, program)  # the record is keyed by the program's real path
@@ -328,7 +337,8 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         where = e.path or e.name
         detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error and not e.found else "")
         why = f"  [{e.found}]" if e.found else ""
-        print(f"  {e.status:<11s} {where}{detail}{why}", flush=True)
+        old = f"  [was: {e.outdated}]" if e.outdated else ""
+        print(f"  {e.status:<11s} {where}{detail}{why}{old}", flush=True)
 
     for prog in programs:
         if runs := deploy.script_programs(prog):
@@ -344,6 +354,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         extra=extra,
         skip=args.exclude or (),
         dry_run=args.dry_run,
+        refresh=args.refresh,
         loader=args.loader,
     )
     statuses = ("to rewrite", "rewritten", "cached", "failed", "no build-id", "not found")
@@ -358,8 +369,8 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     if bad := [e for e in found if not e.ok]:
         print(f"note: {len(bad)} modules discovery found could not be rewritten (listed above): the programs"
               " fail only if they load them")
-    if not deploy.LOADER.exists():
-        print(f"note: the binCFI loader {deploy.LOADER} is not installed (sudo bincfi install-loader)")
+    if note := deploy.loader_note():
+        print(note)
     from bincfi.jit import optin
 
     for note in optin.notes([r for p in programs for r in deploy.script_programs(p) or [p]], root):
@@ -515,6 +526,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--dry-run", action="store_true", help="list what would be rewritten, and why; rewrite nothing")
     p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
     p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
+    p.add_argument(
+        "--refresh",
+        action="store_true",
+        help="also rewrite copies another binCFI made (to get its fixes; copies with older interfaces are always rewritten)",
+    )
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("-q", "--quiet", action="store_true", help="list only modules that are not in the store")

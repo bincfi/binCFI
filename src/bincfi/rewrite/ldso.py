@@ -25,6 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from bincfi import abi
 from bincfi.analysis.module import Analysis
 from bincfi.disasm import Flow
 from bincfi.elf import ElfImage
@@ -114,7 +115,8 @@ def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
         out = Path(tmp) / "rt.s"
         src.write_text(pkg.joinpath("rt.c").read_text())
         (Path(tmp) / "jit.c").write_text(pkg.joinpath("jit.c").read_text())  # rt.c includes it (JIT engines)
-        r = subprocess.run([gcc, *_cflags(gcc), f"-DSTATE_SIZE={state_size}", "-S", "-o", out, src], capture_output=True, text=True)
+        defines = [f"-DSTATE_SIZE={state_size}", *abi.cflags()]  # the format and interface versions (abi.py)
+        r = subprocess.run([gcc, *_cflags(gcc), *defines, "-S", "-o", out, src], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeBuildError(f"compiling rt.c failed:\n{r.stderr}")
         text = out.read_text().splitlines()

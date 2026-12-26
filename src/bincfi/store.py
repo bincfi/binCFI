@@ -3,11 +3,12 @@
 
 Layout, shared with the instrumented ld.so (runtime/ldso/rt.c, swap_in):
 
-    <root>/f11/<first two hex digits of the build-id>/<remaining hex digits>
+    <root>/f12/<first two hex digits of the build-id>/<remaining hex digits>
     <root>/overrides/<build-id>
     <root>/jit/<the program's absolute path, symbolic links resolved>   (jit/optin.py)
 
-`f11` is the binCFI header format the loader understands. The loader looks a module up by
+`f12` is the binCFI header format the loader understands (abi.FORMAT; which copies of that
+format a loader runs: the interface vector, docs/abi.md). The loader looks a module up by
 the build-id of the file it opened and uses the store copy only if it is a regular file
 owned by the user (or root), not writable by group or others, and carries the same build-id
 in its binCFI header.
@@ -28,9 +29,10 @@ import os
 import tempfile
 from pathlib import Path
 
+from bincfi import abi
 from bincfi.elf import ElfImage
 
-FORMAT_DIR = "f11"
+FORMAT_DIR = f"f{abi.FORMAT}"  # copies of another header format are never looked up (abi.py)
 OVERRIDES_DIR = "overrides"
 
 
@@ -115,6 +117,25 @@ def put(
 
     atomic(dst, produce)
     return dst
+
+
+def outdated(copy: str | os.PathLike, refresh: bool = False) -> str:
+    """Why the store copy `copy` should be made again, or "" if it is current: an interface
+    it uses is not at this binCFI's version (abi.py; the loader may still run it), or, with
+    `refresh`, another binCFI made it (fixes reach a copy only when it is made again)."""
+    from bincfi.elf import UnsupportedBinary
+    from bincfi.rewrite.sites import RewrittenModule, SiteError
+
+    try:
+        m = RewrittenModule.from_path(copy)
+    except (OSError, ValueError, SiteError, UnsupportedBinary) as exc:
+        return f"unreadable ({exc})"
+    old = abi.outdated(m.abi, m.format)
+    if old:
+        return "interfaces " + ", ".join(old)
+    if refresh and m.made != abi.made_by():
+        return f"made by {m.made or 'another binCFI'}"
+    return ""
 
 
 # -- overrides ---------------------------------------------------------------------------

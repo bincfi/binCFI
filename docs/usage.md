@@ -381,7 +381,7 @@ An override applies to the store copy of the original you name. The store copy i
 - **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by their group or by others.
-- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader` and `bincfi prewarm --force` your programs again. `--force` matters: without it, `prewarm` keeps the copies an older binCFI made in the same format, and a copy made before a fix doesn't get it (for example, a libnode copy made before binCFI supported V8 leaves `node` stopping at start-up). A new loader still reads copies an older binCFI made in its format; a new copy may need the new loader.
+- **New binCFI versions** may change an interface between the loader and rewritten copies. Every copy records the version of each interface it uses, and the loader runs only copies whose versions it serves; it ignores the others with a message that says what to update ("needs a newer loader: run `sudo bincfi install-loader`", or "made by an older binCFI: run `bincfi prewarm`"). After updating binCFI, run `sudo bincfi install-loader`, then `bincfi prewarm` your programs: it remakes only the copies whose interfaces changed (after a change to the JIT interface, only JIT engines' copies). Add `--refresh` to also remake copies another binCFI made, which brings them fixes that changed no interface. `bincfi audit PROGRAM` shows copies that need prewarm, and whether the installed loader was made by this binCFI. [abi.md](abi.md) explains the rules.
 
 ## 9. Limitations (current version)
 
@@ -431,7 +431,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover] [--refresh]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |

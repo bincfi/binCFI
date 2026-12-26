@@ -23,12 +23,12 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
                  core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
                  (included by rt.c) are its runtime
-tests/unit/      unit tests
+tests/unit/      unit tests; test_abi.py: the loader's rule, each copy's interface vector, and the snapshot of each interface's definitions (abi_snapshot.json)
 tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-to-end tests; test_shadow_stack.py + shadow_stack.cc (M5d: longjmp, signals, contexts and coroutines, threads, vfork, exceptions, cancellation; strict returns, the debug loader reports unfollowed switches)
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
                  test_jit.py: JIT engines (stand-ins of PCRE2 and CPython's perf trampolines, whole process: zones, gates, opt-in, violations)
@@ -44,6 +44,7 @@ tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
                  compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64);
+                 cross_version.py (copies of two revisions under each other's loader and mixed: docs/abi.md);
                  retbench/ (run.py: C++ microbenchmarks and a python loop, original vs whole process, optionally against a revision);
                  M5e: roots.py (distribution roots: fetch, run binCFI and its tests inside), anchor_report.py (M5d's glibc/libgcc anchors)
 tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
@@ -51,6 +52,7 @@ docs/design.md   the approved design and milestone plan
 docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations, uninstall); keep it in step with the CLI
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
+docs/abi.md      interface versions: which loader runs which rewritten copy, how prewarm finds outdated copies, how to bump a field; its history
 docs/jit-status.md  PHP 8 and Node.js under binCFI: what is measured, known gaps, what is not measured (keep in step with the JIT work)
 docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself needs, how the distribution roots test it, version differences, M5d's glibc/libgcc anchors
 ```
@@ -63,6 +65,7 @@ docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself ne
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
 - A hijack test must compute its bad target at run time: any address the code takes as a constant (`lea f+4(%rip)`, even folded by the compiler) is a code-pointer target by policy. In a non-PIE program `&libc_function` is the program's own canonical PLT entry (a constant there): look it up with `dlsym`.
+- **A change to an interface between the loader and rewritten copies, or between two copies, bumps its field in `src/bincfi/abi.py`** (additive: CUR + 1; breaking: CUR + 1 and MIN = CUR) and adds a line to docs/abi.md's history, in the same commit. `tests/unit/test_abi.py` fails when an interface's definitions change without it (update its snapshot after deciding); `scripts/cross_version.py --base origin/main` (CI job `cross-version`) runs copies of both revisions together. Never bump the header format for an interface change.
 - **Every fix made for a specific binary or code shape gets an entry in [docs/cases.md](docs/cases.md)** (next free ID in its area), in the same commit as the fix; cite the ID in the test or code comment.
 - Before committing an analysis change, run `scripts/compare_analysis.py --base HEAD` on the modules it was made for and a few large unrelated ones (libc, libstdc++, python3.12, perl): every target a table lost must be explained.
 - Rewritten executables must work in both launches: directly (`./prog.cfi`, kernel starts the loader from PT_INTERP) and through the loader (`bincfi run`). Tests that need a direct launch give the copy a short `/tmp` symlink as interpreter (`cfi_runtime.short_loader`; `short_loader` in tests/apps) until `/lib64/ld-bincfi64.so.2` is installed. No test runs a copy under the system loader: it faults at its entry point.
@@ -85,7 +88,7 @@ uv run bincfi --help             # the CLI
 uv run bincfi analyze /usr/bin/ls [-o ls.json]   # M1: disassembly, targets by class, jump tables
 uv run bincfi rewrite /usr/bin/ls -o /tmp/ls.cfi [--prewarm] [--keep-asm DIR] [--loader PATH] [--relax SITE]
                                  # executables get PT_INTERP /lib64/ld-bincfi64.so.2: they run as ./ls.cfi. A copy's original code is
-                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 11; a JIT
+                                 # not executable: it runs only under the binCFI loader, among rewritten modules (format 12 and its interface vector, docs/abi.md; a JIT
                                  # engine's copy has 5-byte entries, opened only in opted-in processes: docs/design.md "JIT engines")
                                  # (--prewarm: also rewrite what it loads into the store; otherwise a note names what is missing)
 uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.so.cfi   # the instrumented loader (or: sudo .venv/bin/bincfi install-loader)
@@ -97,7 +100,7 @@ BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (o
                                  # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
-uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store
+uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N] [--refresh]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
                                  # plus what discovery predicts (discover.py: strings, plugin dirs, RUNPATH, siblings; -n shows why;
                                  # --exclude GLOB, --no-discover); --trace -- CMD ARGS: what a real run loads (LD_AUDIT)
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
@@ -109,6 +112,7 @@ uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loade
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 uv run scripts/target_stats.py FILE... [--json OUT]       # targets by class, table sizes, ES-only share, IFUNC (resolvers outside CALL must be 0), sites by label
 uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against a revision; exit 1 if a table lost a target
+uv run scripts/cross_version.py --base origin/main      # copies of two revisions under each other's loader and mixed (docs/abi.md); ~30 s
 uv run scripts/fde_truth.py FILE...                      # boundaries/RAs vs FDE+dynsym truth, for modules without debug symbols
 uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   # analysis failures, unlabelled jumps, misaligned candidates
 uv run scripts/endbr_check.py FILE...                    # endbr64 placement vs the CALL table (IBT modules)

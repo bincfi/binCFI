@@ -119,6 +119,28 @@ jobs:
       - name: Tests
         run: uv run pytest -ra --durations=20
 
+  cross-version:
+    # docs/abi.md: copies made by the base branch's binCFI and by this change's, under each
+    # other's loader and mixed in one process: each run is as native, or refused with the
+    # loader's message. Catches an interface changed without the bump its field needs.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the base branch, for git archive
+      - name: System packages
+        run: |
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils libc6-dev
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Copies of two revisions together
+        run: uv run scripts/cross_version.py --base "origin/${{ github.base_ref }}"
+
   apps:
     # A subset of the app suite (tests/apps), 8 of its 15 scenarios C++: 141 modules to rewrite
     # instead of 560. All 35 scenarios run weekly (extended.yml).

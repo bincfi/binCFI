@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from tests.system import gcc_builds, static_lib, system_lib, system_prog
 
-from bincfi import deploy, store
+from bincfi import abi, deploy, store
 from bincfi.cli import main
 from bincfi.elf import ElfImage
 from tests.conftest import SYSTEM_LIBC
@@ -53,7 +53,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 
 
 def test_store_path_layout(tmp_path):
-    assert store.path_for(tmp_path, "44900829b3") == tmp_path / "f11" / "44" / "900829b3"
+    assert store.path_for(tmp_path, "44900829b3") == tmp_path / f"f{abi.FORMAT}" / "44" / "900829b3"
     with pytest.raises(ValueError):
         store.path_for(tmp_path, "../x")
     with pytest.raises(ValueError):
@@ -175,7 +175,8 @@ def test_runtime_source_is_c11():
     if probe.returncode != 0:
         pytest.skip("this gcc has no -Wc11-c2x-compat")
     rt = Path(ldso.__file__).parent.parent / "runtime" / "ldso" / "rt.c"
-    r = subprocess.run([gcc, *ldso._cflags(gcc), "-Wc11-c2x-compat", "-DSTATE_SIZE=65536", "-fsyntax-only", str(rt)], capture_output=True, text=True)
+    defines = ["-DSTATE_SIZE=65536", *abi.cflags()]
+    r = subprocess.run([gcc, *ldso._cflags(gcc), "-Wc11-c2x-compat", *defines, "-fsyntax-only", str(rt)], capture_output=True, text=True)
     assert r.returncode == 0 and "warning" not in r.stderr, r.stderr
 
 
@@ -262,6 +263,7 @@ def test_sites_and_override_commands(built, tmp_path, capsys, cfi_runtime):
     capsys.readouterr()
     assert main(["sites", str(copy)]) == 0
     out = capsys.readouterr().out
+    assert f"header format {abi.FORMAT}, interfaces core " in out, out  # its interface vector (docs/abi.md)
     tails = [line.split()[0] for line in out.splitlines()[1:] if line.split()[1] == "tail"]
     assert len(tails) == 1, out  # call_hook's `jmp *%rax`
     site = int(tails[0], 16)
@@ -459,6 +461,40 @@ def test_prewarm(prog_with_lib, cfi_runtime, tmp_path):
     assert {e.status for e in deploy.prewarm([prog_with_lib["uses_lib"]], root)} == {"cached"}
     gone = deploy.prewarm([prog_with_lib["uses_gone"]], root, jobs=1)
     assert {e.name: e.status for e in gone}["libgone.so"] == "not found"
+
+
+def test_prewarm_redoes_outdated_copies(prog_with_lib, cfi_runtime, tmp_path):
+    """docs/abi.md: prewarm rewrites a copy whose interfaces are not all at this binCFI's
+    version, and leaves the others; with refresh, also a copy another binCFI made (its
+    stamp). audit shows the first as still running."""
+    from bincfi.rewrite.sites import RewrittenModule
+
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    prog, lib = prog_with_lib["uses_lib"], prog_with_lib["lib"]
+    deploy.prewarm([prog], root, jobs=1)
+    copy = store.lookup(root, lib)
+    m = RewrittenModule.from_path(copy)
+    data = bytearray(copy.read_bytes())
+    jit = abi.BY_NAME["jit"]
+    data[m.header_offset + abi.HEADER_ABI + jit.byte] = jit.cur + 1  # as a newer binCFI would make it
+    copy.write_bytes(data)
+    assert store.outdated(copy) == f"interfaces jit {jit.cur + 1} (now {jit.cur})"
+    audit = {e.name: e for e in deploy.audit(prog, root)}
+    assert audit["lib.so"].status == "outdated" and "needs a newer loader" in audit["lib.so"].note
+    entries = {e.name: e for e in deploy.prewarm([prog], root, jobs=1)}
+    assert {k: e.status for k, e in entries.items()} == {"uses_lib": "cached", "lib.so": "rewritten", "libc.so.6": "cached"}
+    assert entries["lib.so"].outdated == f"interfaces jit {jit.cur + 1} (now {jit.cur})"
+    assert store.outdated(copy) == ""
+    # another binCFI's stamp: kept, unless refresh
+    copy = store.lookup(root, lib)
+    data = copy.read_bytes()
+    stamp = abi.made_by().encode()
+    copy.write_bytes(data.replace(stamp, b"binCFI 0000000000000000"))
+    assert {e.status for e in deploy.prewarm([prog], root, jobs=1)} == {"cached"}
+    assert store.outdated(copy, refresh=True) == "made by binCFI 0000000000000000"
+    entries = {e.name: e.status for e in deploy.prewarm([prog], root, jobs=1, refresh=True)}
+    assert entries["lib.so"] == "rewritten" and RewrittenModule.from_path(copy).made == abi.made_by()
 
 
 def test_prewarm_command(prog_with_lib, cfi_runtime, tmp_path, capsys):
@@ -910,6 +946,32 @@ def test_jit_commands(built, tmp_path, capsys):
     assert word() == 2
     assert main(["jit", "disable", str(prog), "--store", str(root)]) == 0
     assert word() == 0 and optin.records(root) == {}
+
+
+def test_jit_enable_remakes_a_copy_made_before_its_engine(tmp_path, capsys):
+    """docs/abi.md, the stamp: an engine module's store copy that is not an engine copy and
+    that another binCFI made (before binCFI supported its engine) is made again by `jit
+    enable`; one this binCFI made stays (the module failed the engine's checks)."""
+    from bincfi.jit.emit import HEADER_JIT
+    from bincfi.rewrite.sites import RewrittenModule
+
+    grep, pcre2 = system_prog("grep"), system_lib("libpcre2-8.so.0")
+    if not pcre2.exists() or "libpcre2-8" not in subprocess.run(["ldd", grep], capture_output=True, text=True).stdout:
+        pytest.skip("grep does not load libpcre2-8 here")
+    root = tmp_path / "store"
+    copy = store.put(root, pcre2)
+    m = RewrittenModule.from_path(copy)
+    assert m.header_u32(HEADER_JIT) != 0
+    data = bytearray(copy.read_bytes())
+    data[m.header_offset + HEADER_JIT : m.header_offset + HEADER_JIT + 4] = bytes(4)  # as before its engine
+    copy.write_bytes(data)
+    argv = ["jit", "enable", str(grep), "pcre2", "--store", str(root)]
+    assert main(argv) == 0
+    assert "made again (" not in capsys.readouterr().out  # this binCFI made it: kept
+    copy.write_bytes(bytes(data).replace(abi.made_by().encode(), b"binCFI 0000000000000000"))
+    assert main(argv) == 0
+    assert f"store copy of {pcre2}: made again" in capsys.readouterr().out
+    assert RewrittenModule.from_path(copy).header_u32(HEADER_JIT) != 0
 
 
 def test_jit_notes(built, tmp_path):
