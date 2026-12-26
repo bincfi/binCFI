@@ -812,27 +812,26 @@ def test_run_dynamic_program(prog_with_lib, cfi_runtime, tmp_path):
     assert (r.returncode, r.stdout, r.stderr) == (0, b"2\n", b""), r
 
 
-def test_install_loader_if_stale(tmp_path):
-    """`install-loader --if-stale` (what the apt hook runs) rewrites a loader made from
-    another build (or by an older binCFI) and leaves a current one alone."""
+def test_install_loader_always_rewrites(tmp_path):
+    """`install-loader` (what the apt hook runs) rewrites the loader every time, also one made
+    from the same ld.so: a check of the build-id and the header format kept loaders whose
+    runtime had changed. `--if-stale`, which hooks written by earlier versions pass, is
+    accepted and changes nothing."""
     import shutil
 
     dest = tmp_path / "ld"
     shutil.copy(system_prog("false"), dest)  # stands in for a loader made from another build
-    r = _bincfi("install-loader", "--if-stale", "--source", system_prog("true"), "--dest", dest)
-    assert r.returncode == 0 and b"installed" in r.stdout, r
-    assert deploy.loader_is_current(dest, system_prog("true"))
-    before = dest.read_bytes()
-    r = _bincfi("install-loader", "--if-stale", "--source", system_prog("true"), "--dest", dest)
-    assert r.returncode == 0 and b"is current" in r.stdout, r
-    assert dest.read_bytes() == before
-    shutil.copy(system_prog("true"), dest)  # the right build, not rewritten
-    assert not deploy.loader_is_current(dest, system_prog("true"))
+    for flags in ([], [], ["--if-stale"]):
+        before = dest.stat().st_ino
+        r = _bincfi("install-loader", *flags, "--source", system_prog("true"), "--dest", dest)
+        assert r.returncode == 0 and b"installed" in r.stdout, r
+        assert dest.stat().st_ino != before  # a new file, renamed into place
+    assert ElfImage.from_path(dest).build_id == ElfImage.from_path(system_prog("true")).build_id
 
 
 def test_apt_hook_text():
     text = deploy.apt_hook_text(Path("/opt/bincfi/bin/bincfi"))
-    assert 'DPkg::Post-Invoke { "if [ -x /opt/bincfi/bin/bincfi ]; then /opt/bincfi/bin/bincfi install-loader --if-stale || true; fi"; };' in text
+    assert 'DPkg::Post-Invoke { "if [ -x /opt/bincfi/bin/bincfi ]; then /opt/bincfi/bin/bincfi install-loader || true; fi"; };' in text
     for bad in ("bincfi", "/opt/my bincfi/bin/bincfi", '/opt/x";rm/bincfi'):
         with pytest.raises(ValueError):
             deploy.apt_hook_text(Path(bad))
@@ -851,7 +850,7 @@ def test_apt_hook_needs_a_root_owned_install(tmp_path):
     dest = tmp_path / "ld"
     shutil.copy(system_prog("true"), dest)
     hook = tmp_path / "hook"
-    r = _bincfi("install-loader", "--if-stale", "--apt-hook", "--apt-hook-file", hook, "--source", system_prog("true"), "--dest", dest)
+    r = _bincfi("install-loader", "--apt-hook", "--apt-hook-file", hook, "--source", system_prog("true"), "--dest", dest)
     assert r.returncode == 2 and b"not root's" in r.stderr, r
     assert not hook.exists()
 

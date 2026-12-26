@@ -37,7 +37,7 @@ binCFI runs on the system it protects: it rewrites with that system's tools and 
 | gcc (the loader's runtime, `rt.c`) | 7.5 (openSUSE Leap 15.6) | GCC 7 has no `-fcf-protection` (cases.md TC-1); GCC 16 is handled too (TC-2). |
 | Kernel | the test host's (6.18) | The roots below share the host's kernel. Kernels before 5.18 compute `AT_PHDR` differently; the writer's layout works with both (LDR-10). |
 
-**Installing the loader** (`sudo bincfi install-loader`) works on every distribution. The `--apt-hook` option, which reinstalls the loader after glibc upgrades, exists only for apt (Debian, Ubuntu). On dnf and zypper systems, run `sudo bincfi install-loader --if-stale` after a glibc update. Until then, a stale loader warns at every start, and `deny` mode refuses to run anything.
+**Installing the loader** (`sudo bincfi install-loader`) works on every distribution. The `--apt-hook` option, which reinstalls the loader after glibc upgrades, exists only for apt (Debian, Ubuntu). On dnf and zypper systems, run `sudo bincfi install-loader` after a glibc update. Until then, a stale loader warns at every start, and `deny` mode refuses to run anything.
 
 ## How it is tested
 

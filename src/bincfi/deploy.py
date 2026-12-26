@@ -209,38 +209,21 @@ def install_loader(dest: Path = LOADER, source: Path = SYSTEM_LOADER, **rewrite_
     return dest
 
 
-def loader_is_current(dest: Path = LOADER, source: Path = SYSTEM_LOADER) -> bool:
-    """Whether `dest` exists, was made from the build of ld.so now at `source` (the rewrite
-    keeps the original's build-id note; the loader makes the same check at start-up), and has
-    the binCFI header format of this version (rewritten modules of another format are not
-    recognised by it)."""
-    if not dest.exists():
-        return False
-    if ElfImage.from_path(dest).build_id != ElfImage.from_path(source).build_id:
-        return False
-    from bincfi.rewrite.emit import FORMAT
-    from bincfi.rewrite.sites import RewrittenModule, SiteError
-
-    try:
-        return RewrittenModule.from_path(dest).format == FORMAT
-    except SiteError:
-        return False
-
-
 APT_HOOK = Path("/etc/apt/apt.conf.d/80bincfi-loader")
 _SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
 def apt_hook_text(bincfi: Path) -> str:
-    """An apt configuration file that runs `bincfi install-loader --if-stale` after every
-    dpkg run (DPkg::Post-Invoke): when an upgrade replaced the system ld.so, the loader is
-    rewritten from the new one. Cheap otherwise (two build-ids compared)."""
+    """An apt configuration file that runs `bincfi install-loader` after every dpkg run
+    (DPkg::Post-Invoke): the loader is rewritten from the system ld.so each time (about 2 s),
+    so it follows both glibc upgrades and the installed binCFI. No staleness check: one that
+    compared the ld.so build-id and the header format kept loaders whose runtime had changed."""
     if not bincfi.is_absolute() or not _SAFE_PATH.fullmatch(str(bincfi)):
         raise ValueError(f"{bincfi}: the apt hook needs an absolute path of plain characters")
     return (
-        f"// binCFI: rewrite {LOADER} again when an upgrade replaces the system ld.so\n"
+        f"// binCFI: rewrite {LOADER} from the system ld.so after every dpkg run\n"
         "// (written by `bincfi install-loader --apt-hook`; delete this file to stop it)\n"
-        f'DPkg::Post-Invoke {{ "if [ -x {bincfi} ]; then {bincfi} install-loader --if-stale || true; fi"; }};\n'
+        f'DPkg::Post-Invoke {{ "if [ -x {bincfi} ]; then {bincfi} install-loader || true; fi"; }};\n'
     )
 
 

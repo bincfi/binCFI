@@ -258,15 +258,12 @@ def cmd_install_loader(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     try:
-        if args.if_stale and deploy.loader_is_current(args.dest, args.source):
-            print(f"{args.dest} is current (made from {args.source})")
-        else:
-            dest = deploy.install_loader(args.dest, args.source)
-            print(f"installed {dest} (from {args.source})")
+        dest = deploy.install_loader(args.dest, args.source)
+        print(f"installed {dest} (from {args.source})")
         if args.apt_hook:
             bincfi = Path(sys.prefix) / "bin" / "bincfi"
             hook = deploy.install_apt_hook(bincfi, args.apt_hook_file or deploy.APT_HOOK)
-            print(f"apt hook: {hook} (after each dpkg run: {bincfi} install-loader --if-stale)")
+            print(f"apt hook: {hook} (after each dpkg run: {bincfi} install-loader)")
     except OSError as exc:
         hint = " (needs root: sudo bincfi install-loader)" if type(exc) is PermissionError and exc.errno else ""
         print(f"bincfi: {exc}{hint}", file=sys.stderr)
@@ -485,11 +482,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("install-loader", help=f"rewrite the system loader into {LOADER} (needs root)")
     p.add_argument("--dest", type=Path, default=LOADER)
     p.add_argument("--source", type=Path, default=SYSTEM_LOADER)
-    p.add_argument("--if-stale", action="store_true", help="do nothing if the loader was made from the current system ld.so")
+    # accepted and ignored: apt hooks written by earlier versions pass it, and the loader is
+    # now always rewritten (a staleness check kept loaders whose runtime had changed)
+    p.add_argument("--if-stale", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--apt-hook",
         action="store_true",
-        help="also install an apt hook that runs `install-loader --if-stale` after each dpkg run (bincfi must be root's)",
+        help="also install an apt hook that runs `install-loader` after each dpkg run (bincfi must be root's)",
     )
     p.add_argument("--apt-hook-file", type=Path, default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_install_loader)

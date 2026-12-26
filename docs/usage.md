@@ -62,7 +62,7 @@ binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64
 
 Under `BINCFI_UNINSTRUMENTED=deny`, a stale loader refuses to run anything.
 
-On distributions without apt (dnf, zypper), run `sudo bincfi install-loader --if-stale` after each glibc update; it reinstalls the loader only when the system `ld.so` has changed.
+On distributions without apt (dnf, zypper), run `sudo bincfi install-loader` after each glibc update. It always rewrites the loader (about 2 seconds), so there is nothing to check first.
 
 On Debian and Ubuntu, to reinstall it automatically after every upgrade, install an apt hook. apt runs the hook as root, so binCFI refuses to install it from an installation your user can modify. Install binCFI somewhere only root can change, then add the hook:
 
@@ -74,9 +74,9 @@ sudo /opt/bincfi/bin/bincfi install-loader --apt-hook
 
 What this does:
 
-- It writes `/etc/apt/apt.conf.d/80bincfi-loader`. After each dpkg run, the hook runs `bincfi install-loader --if-stale`, which rewrites the loader only when the system `ld.so` has changed.
+- It writes `/etc/apt/apt.conf.d/80bincfi-loader`. After each dpkg run, the hook runs `bincfi install-loader`, which rewrites the loader from the system `ld.so` (about 2 seconds).
 - To remove the hook, delete that file.
-- A `dpkg -i` run by hand bypasses apt hooks. After one, run `sudo bincfi install-loader --if-stale` yourself.
+- A `dpkg -i` run by hand bypasses apt hooks. After one, run `sudo bincfi install-loader` yourself.
 - The hook follows glibc only. After updating binCFI itself, reinstall `/opt/bincfi` and run `install-loader` again.
 
 ## 3. Protect a program and run it as usual
@@ -381,7 +381,7 @@ An override applies to the store copy of the original you name. The store copy i
 - **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by their group or by others.
-- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader` and `bincfi prewarm` your programs again. Leave out `--if-stale` here: it compares only the system `ld.so` the loader was made from and the format number, so it keeps a loader whose runtime changed within the same format.
+- **New binCFI versions** sometimes change the format of rewritten files. The loader then ignores the old copies, and modules show up as not instrumented. After updating binCFI, run `sudo bincfi install-loader` and `bincfi prewarm --force` your programs again. `--force` matters: without it, `prewarm` keeps the copies an older binCFI made in the same format, and a copy made before a fix doesn't get it (for example, a libnode copy made before binCFI supported V8 leaves `node` stopping at start-up). A new loader still reads copies an older binCFI made in its format; a new copy may need the new loader.
 
 ## 9. Limitations (current version)
 
@@ -429,7 +429,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 
 | Command | Purpose |
 |---|---|
-| `sudo bincfi install-loader [--if-stale] [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2`; optionally the apt hook. |
+| `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
 | `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |

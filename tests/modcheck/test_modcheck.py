@@ -537,8 +537,10 @@ def test_installed_loader(progs, cfi_runtime, tmp_path):
 
     if not deploy.LOADER.exists():
         pytest.skip(f"{deploy.LOADER} is not installed (sudo .venv/bin/bincfi install-loader)")
-    if not deploy.loader_is_current():
-        pytest.skip(f"{deploy.LOADER} was made from another glibc or by an older binCFI: install it again")
+    fresh = tmp_path / "ld.fresh"
+    rewrite(deploy.SYSTEM_LOADER, fresh)  # deterministic: the loader this tree would install
+    if fresh.read_bytes() != deploy.LOADER.read_bytes():
+        pytest.skip(f"{deploy.LOADER} was made from another glibc or binCFI: sudo .venv/bin/bincfi install-loader")
     cache = tmp_path / "cache"
     (cache / "bincfi").mkdir(parents=True)
     shutil.copytree(cfi_runtime.store, cache / "bincfi" / "store")
