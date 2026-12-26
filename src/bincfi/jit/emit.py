@@ -84,6 +84,14 @@ def gates(jm: JitModule | None, label: Callable[[int], str], site_record: str) -
     return out
 
 
+def untabled(jm: JitModule | None) -> tuple[tuple[int, int], ...]:
+    """Ranges whose targets stay out of the copy's RET and CALL tables: an engine module's
+    static zones. A lookup into one then misses the tables and takes the zone's path (in an
+    opted-in process: the original code, natively; JIT-18), so no pointer into V8's blob
+    reaches the blob's translation, whose frames V8's stack walker does not know (JIT-19)."""
+    return jm.zones if jm is not None else ()
+
+
 def tables(jm: JitModule | None) -> list[str]:
     """The JIT record and its tables, in the binCFI segment."""
     if jm is None:

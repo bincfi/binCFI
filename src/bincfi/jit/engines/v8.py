@@ -192,6 +192,11 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
     blob, why = find_v8_blob(a)
     if blob is None:
         raise JitError(why or "no V8 embedded blob (Node 18 or later)")
+    if blob.exits:
+        # a direct branch out of the blob lands on original code outside any zone, which is
+        # not executable: refused here rather than a fault at run time (docs/cases.md JIT-20;
+        # none in Node 18 to 22, whose builtins reach C++ through external references)
+        raise JitError(f"the V8 blob branches directly to {blob.exits[0]:#x} outside it ({len(blob.exits)} target(s))")
     outside = lambda ts: tuple(t for t in ts if not blob.start <= t < blob.end)  # noqa: E731
     requesters = tuple(sorted({r.ret for r in requests if r.ret is not None}))
     return Allowed(requesters, outside(taken_functions(a)), outside(code_labels(a)), ((blob.start, blob.end),))

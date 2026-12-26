@@ -57,6 +57,27 @@ docs/jit-status.md  PHP 8 and Node.js under binCFI: what is measured, known gaps
 docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself needs, how the distribution roots test it, version differences, M5d's glibc/libgcc anchors
 ```
 
+## Code map: where things are
+
+Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not line numbers.
+
+| Concern | Where |
+|---|---|
+| Analysis entry; targets by class | analysis/module.py `analyze`; analysis/targets.py `TargetClass`, `classify_branches`, `label_jumps`, `*_code_pointers` |
+| Jump tables (backward walk, spill slots JT-20, function constants JT-18) | analysis/jumptables.py `Walker._step`, `Walker._function_constant`, `Walker._frame_escapes`, `find_jump_tables`, `enumerate_form` |
+| M5d anchors (setjmp/longjmp, contexts, eh_return) | analysis/anchors.py `find_anchors` |
+| Rewrite pipeline | rewrite/rewriter.py `rewrite` → rewrite/emit.py `Emitter.emit` (RET/CALL tables' keys, header, `_abi_line`) → rewrite/mtt.py `build_table` |
+| Header layout and format | rewrite/emit.py module docstring; src/bincfi/abi.py (`FORMAT`, fields, `cflags`, `made_by`); reader: rewrite/sites.py `RewrittenModule` |
+| Loader build | rewrite/ldso.py `runtime_source`, `prepare` (syscall hooks); deploy.py `install_loader` |
+| Loader runtime: dispatch | runtime/ldso/rt.c `rt_dispatch` (cross-module lookups), `mtt_lookup`; runtime/lookup.s (in-module lookups) |
+| Loader runtime: opening copies | rt.c `read_elf`, `store_open`, `swap_in`, `abi_refused`, `report_original`, `register_mapped` |
+| JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
+| JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
+| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies`; discover.py |
+| CLI | cli.py `main` and its `cmd_*` functions; jit/cli.py `cmd_jit` |
+
+**Reading code, to keep the context small:** read a whole function or section in one call (Read with offset/limit, or one `sed -n` over its full range), not in 30-line steps; combine greps into one pattern over the files needed; start from this map. Long work goes into fresh sessions from a handover note (PROGRESS.md, `~/bincfi-jit/HANDOVER.md`): every call re-reads the whole context.
+
 ## Conventions
 
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.

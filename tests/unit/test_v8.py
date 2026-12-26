@@ -218,3 +218,15 @@ def test_v8_engine_without_blob(assemble):
     path = libnode(assemble, caller="    lea uses_v8(%rip), %rax", code_accessor="    xor %eax, %eax\n    ret\n")
     jm, report = jit.identify(analyze(ElfImage.from_path(path)))
     assert jm is None and report.startswith("v8 engine not supported here (V8 embedded blob not found ("), report
+
+
+def test_v8_engine_with_a_blob_exit(assemble):
+    # docs/cases.md JIT-20: a direct branch out of the blob would land on original code outside
+    # the static zone, which is not executable: the engine is refused at rewrite time
+    from bincfi import jit
+
+    path = libnode(assemble, caller="    lea uses_v8(%rip), %rax", blob=BLOB.replace("call 1f", "call uses_v8"))
+    jm, report = jit.identify(analyze(ElfImage.from_path(path)))
+    assert jm is None, report
+    assert report.startswith("v8 engine not supported here (the V8 blob branches directly to"), report
+    assert f"{symbol(path, 'uses_v8'):#x} outside it (1 target(s))" in report

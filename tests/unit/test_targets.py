@@ -264,13 +264,27 @@ switch_dispatch:
         ("mov %rax, -0x28(%rbp)", "", "mov -0x28(%rbp), %rsi", True),
         ("mov %rax, 0x18(%rsp)", "push %rdx\n    pop %rdx", "mov 0x18(%rsp), %rsi", False),  # the slot moved
         ("mov %rax, 0x18(%rsp)", "", "mov 0x20(%rsp), %rsi", False),  # another slot
+        # writes that may reach the slot end it (the review of PR #21)
+        ("mov %rax, 0x18(%rsp)", "movq %xmm0, 0x18(%rsp)", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "movq $0, 0x18(%rsp)", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "movl $0, 0x1c(%rsp)", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "addq %rdx, 0x18(%rsp)", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "mov %rcx, -0x8(%rbp)", "mov 0x18(%rsp), %rsi", False),  # the other frame register
+        ("mov %rax, 0x18(%rsp)", "lea 0x10(%rsp), %rdi\n    call case0", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "lea 0x10(%rsp), %rdi\n    mov %rcx, (%rdi)", "mov 0x18(%rsp), %rsi", False),
+        ("mov %rax, 0x18(%rsp)", "lea 0x10(%rsp), %rdi\n    rep stosq", "mov 0x18(%rsp), %rsi", False),
+        # and writes that cannot do not
+        ("mov %rax, 0x18(%rsp)", "movl $0, 0x20(%rsp)\n    movq $0, 0x10(%rsp)", "mov 0x18(%rsp), %rsi", True),
+        ("mov %rax, 0x18(%rsp)", "mov %rcx, (%rdi)\n    call case0", "mov 0x18(%rsp), %rsi", True),  # no address in the frame taken
     ],
 )
 def test_table_base_reloaded_from_its_spill_slot(assemble, store, between, reload, resolved):
     """docs/cases.md JT-20: Brotli's decoder (libbrotlidec.so.1.1.0, Debian 13) computes its
     state machine's table base, spills it, checks the state in memory (`cmpl $0x1a,(%rbx);
     ja`), then reloads the base and the state and dispatches. The reload stands for the slot
-    until the store; a slot whose base register changed in between is unknown."""
+    until the store; a slot whose base register changed in between, or that a write may
+    reach (overlapping it, through the other frame register, or through an address taken in
+    the frame), is unknown."""
     src = (
         "    .text\n"
         + labels("switch_dispatch", "case0", "case1", "case2", "case3")

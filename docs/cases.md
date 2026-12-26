@@ -557,8 +557,13 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Fix:** when that substitution fails and the value is an 8-byte load from %rsp or %rbp
   plus a constant, the register stands for the slot (`slot:rsp+0x18`) from there on; a store
   of a register to the same slot further back replaces it with that register. If the slot's
-  base register changes in between (`push`, `pop`, `sub $n,%rsp`, `leave`), the slot is
-  unknown and the walk gives up as before. The store must come within 16 instructions of the
+  base register changes in between (`push`, `pop`, `sub $n,%rsp`, `leave`), or a write may
+  reach it, the slot is unknown and the walk gives up as before. A write may reach it when it
+  overlaps it through the same base register (`movq %xmm0,0x18(%rsp)`, `movl $0,0x1c(%rsp)`,
+  `addq`), goes through the other frame register, or, in a function that puts an address in
+  its frame into a register (`lea 0x10(%rsp),%rdi`, `mov %rsp,%rsi`; a function without an FDE
+  counts as one), is a call, a system call, a string store or a write through another
+  register (the review of PR #21; mostly theoretical for a compiler's spill slot). The store must come within 16 instructions of the
   reload (as the bound search's 16), and a path that went through a reload is kept apart in
   the walk's deduplication: arriving deeper at a point a path without reload also reaches,
   it would stand in for that path, whose window then ended elsewhere. A first version
@@ -575,8 +580,10 @@ Open cases, and residue that was explained but not changed, are listed at the en
   openSUSE Leap 15.6's `node20` gains the same table (its Brotli is linked in). Then Node 20's
   `test-zlib*` tests pass under binCFI on Debian 13.
 - **Test:** `test_targets::test_table_base_reloaded_from_its_spill_slot` (an %rsp and an %rbp
-  slot fail without the fix; a `push`/`pop` in between and another slot stay unresolved).
-- **Commit:** the commit "Analysis: a table base reloaded from its spill slot (JT-20)".
+  slot fail without the fix; a `push`/`pop` in between, another slot, and each write that may
+  reach the slot stay unresolved; disjoint writes, and a call or a write through another
+  register in a function that takes no frame address, do not).
+- **Commit:** the commit "Analysis: a table base reloaded from its spill slot (JT-20)"; the writes that end a slot: the commit "Review of PR #21: blob pointers, blob exits, JT-20's slot writes".
 
 ## Targets
 
@@ -2924,6 +2931,43 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   unchanged for every module that is no engine module.
 - **Test:** `test_jit_v8::test_opted_in_program_runs_the_blob[call]`.
 - **Commit:** the commit "JIT v2 Phase 3: V8 (Node.js 18 to 22)".
+
+### JIT-19 A code pointer into the blob led to the blob's translation
+- **Transfer:** C++ → V8's blob through a pointer the module takes to it (a CK target inside the
+  static zone): an indirect call or jump of libnode, a lookup that hit the module's tables.
+- **Where:** libnode (Node 18 to 22): 3 such pointers in each blob, among them the blob's
+  start, which `DefaultEmbeddedBlobCode` takes with `lea` (Node 20 and later) or a relocated
+  pointer (Node 18). Found by the review of PR #21; not seen to fail.
+- **Shape:** an address in the blob that is a target of the module's own analysis is in its
+  CALL table (and an address after a call in the blob in its RET table), so a lookup found
+  its translation instead of missing the tables and taking the static zone's path (JIT-18).
+- **Symptom:** none measured; a call this way runs the translated builtin, whose frames V8's
+  stack walker does not know as a builtin's.
+- **Fix:** an engine module's tables hold no target inside its static zones (`jit/emit.py`
+  `untabled`, used by `rewrite/emit.py`): every lookup into the blob misses them and goes to
+  the zone's path, natively in an opted-in process and a violation elsewhere, as before.
+- **Why:** the blob runs only natively; its translation is never meant to run. No interface
+  changes: the loader already takes that path for a miss (JIT-18).
+- **Test:** `test_jit_v8::test_no_table_leads_into_the_blob` (fails without the fix: the blob's
+  start was a key).
+- **Commit:** the commit "Review of PR #21: blob pointers, blob exits, JT-20's slot writes".
+
+### JIT-20 A direct branch out of the blob
+- **Transfer:** V8's blob → the module's code by a direct `call`/`jmp`, in an opted-in process.
+- **Where:** no build measured: the blobs of Node 18 (Ubuntu 24.04), 20 (Debian 13) and 22
+  (Ubuntu 26.04) branch directly to nothing outside themselves (their builtins reach C++
+  through external references, which are indirect). Found by the review of PR #21.
+- **Shape:** `find_v8_blob` collected these targets (`exits`) and the summary counted them, but
+  the engine's allowed set did not use them: such a target has no entry.
+- **Symptom (expected):** the branch lands on the module's original code outside the static
+  zone, which is not executable: SIGSEGV, with no word at rewrite time.
+- **Fix:** the v8 engine refuses a blob with exits (`v8.facts`: "the V8 blob branches
+  directly to ..."); the module is rewritten strictly and the summary says why, like any
+  other fact that does not hold.
+- **Why:** refusing is checked on every build; adding the exits to the allowed set would give
+  entries to targets no build has, untested.
+- **Test:** `test_v8::test_v8_engine_with_a_blob_exit`.
+- **Commit:** the commit "Review of PR #21: blob pointers, blob exits, JT-20's slot writes".
 
 ## Open cases and explained residue
 

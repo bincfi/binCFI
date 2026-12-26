@@ -177,6 +177,34 @@ def test_stand_in_is_the_engine(node):
     assert not [t for t in jm.entries if blob <= t < end], report
 
 
+def table_keys(copy) -> set[int]:
+    """The keys of a rewritten copy's RET and CALL tables (rewrite/emit.py: header offsets 16
+    and 24, module-relative; {u32 key, u32 translation} slots)."""
+    from bincfi.rewrite.sites import RewrittenModule
+
+    m = RewrittenModule.from_path(copy)
+    keys = set()
+    for at in (16, 24):
+        table, log2 = m.header_u32(at), m.header_u32(at + 4)
+        keys |= {k for k in (m.image.read_u32(table + 8 * i) for i in range(1 << log2)) if k}
+    return keys
+
+
+@needs_gcc
+def test_no_table_leads_into_the_blob(cfi_runtime, node):
+    """docs/cases.md JIT-19: the module takes the blob's start (the accessor's `lea`), a CK
+    target, but the copy's tables hold no address in the blob: a lookup there takes the static
+    zone's path (natively, opted in), never the blob's translation."""
+    from bincfi.analysis.module import analyze
+    from bincfi.analysis.targets import TargetClass
+
+    blob = next(s for s in ElfImage.from_path(node["lib"]).static_symbols if s.name == "v8_blob").value
+    end = next(s for s in ElfImage.from_path(node["lib"]).static_symbols if s.name == "v8_blob_end").value
+    assert analyze(ElfImage.from_path(node["lib"])).targets.classes.get(blob, 0) & TargetClass.CK
+    keys = table_keys(cfi_runtime.put(node["lib"]))
+    assert keys and not [k for k in keys if blob <= k < end]
+
+
 @pytest.mark.parametrize(
     "mode, expected",
     [

@@ -769,8 +769,10 @@ class Emitter:
 
     def emit(self) -> EmittedModule:
         targets = self.a.targets
-        ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS]
-        call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS]
+        native = jit_emit.untabled(self.jit)  # a JIT engine module's static zones
+        keep = lambda a: not any(lo <= a < hi for lo, hi in native)  # noqa: E731
+        ret_keys = [a for a, c in targets.classes.items() if c & RET_CLASS and keep(a)]
+        call_keys = [a for a, c in targets.classes.items() if c & CALL_CLASS and keep(a)]
         ret_table, call_table = build_table(ret_keys), build_table(call_keys)
         out = self.out
         out += [

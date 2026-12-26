@@ -203,6 +203,58 @@ def _slot_base(name: str) -> str:
     return name[len(SLOT) : len(SLOT) + 3]
 
 
+# Instructions whose first operand, memory or not, is only read.
+_READS_FIRST = ("cmp", "test", "bt", "push", "ucomiss", "ucomisd", "comiss", "comisd", "vucomiss", "vucomisd", "vcomiss", "vcomisd", "ptest", "vptest", "nop", "lea")
+
+
+def _may_write_slot(insn: Insn, name: str, escaped: bool) -> bool:
+    """`insn` may write some byte of the 8-byte slot `name` (JT-20), short of the store of a
+    register that defines it: a write through the slot's base register plus a constant that
+    overlaps it (`movq %xmm0,0x18(%rsp)`, `movl $0,0x1c(%rsp)`, `addq`), through the other
+    frame register, or, when the function takes an address in its frame (`escaped`), a call,
+    a system call, a string store or a write through any other register."""
+    if insn.flow in (Flow.CALL, Flow.SYSCALL):
+        return escaped
+    m = insn.mnemonic
+    ops = _operands(insn)
+    if insn.mem is None or m.startswith(("prefetch", "cmps", "scas", "lods")):
+        return False
+    if m in ("xchg", "xadd", "cmpxchg"):
+        writes = True
+    else:
+        writes = bool(ops) and "[" in ops[0] and m not in _READS_FIRST
+    if not writes:
+        return False
+    if m[:4] in _STRING_WRITES:
+        return escaped  # rep stos/movs: through %rdi, any length
+    addr = _mem_lin(insn)
+    if addr is None or addr.mem is not None:
+        return True
+    frame = {v for v, _ in addr.terms} & {"rsp", "rbp"}
+    if not frame:
+        return escaped
+    if len(addr.terms) != 1 or frame != {_slot_base(name)} or insn.mem.size <= 0:
+        return True
+    lo, at = _signed(addr.const), int(name[len(SLOT) + 3 :], 16)
+    return lo < at + 8 and at < lo + insn.mem.size
+
+
+def _takes_frame_address(insn: Insn) -> bool:
+    """`insn` puts an address in the stack frame somewhere it can be passed on (JT-20)."""
+    m, ops = insn.mnemonic, _operands(insn)
+    if m == "lea" and insn.mem is not None and insn.mem.base and reg64(insn.mem.base) in ("rsp", "rbp"):
+        return True
+    if m == "push" and ops and ops[0] in insn.reg_ops and reg64(ops[0]) == "rsp":
+        return True
+    if m in ("mov", "xchg") and len(ops) == 2 and all(o in insn.reg_ops for o in ops):
+        dst, src = reg64(ops[0]), reg64(ops[1])
+        if src in ("rsp", "rbp") and not (dst == "rbp" and src == "rsp") and not (dst == "rsp" and src == "rbp"):
+            return True
+        if m == "xchg" and dst in ("rsp", "rbp"):
+            return True
+    return "[" in (ops[0] if ops else "") and any(o in insn.reg_ops and reg64(o) in ("rsp", "rbp") for o in ops[1:])
+
+
 def _dest(insn: Insn) -> str | None:
     if insn.mnemonic in ("cmp", "test", "push", ".byte", "bt") or insn.mnemonic.startswith("scas") or insn.flow is not Flow.NONE:
         return None
@@ -328,6 +380,7 @@ class Walker:
     # Resolved tables as edges (JT-11): target address -> the indices of the jumps to it.
     table_edges: dict[int, set[int]] = field(default_factory=dict, init=False)
     function_constants: dict[tuple, int | None] = field(default_factory=dict, init=False)
+    escapes: dict[tuple[int, int] | None, bool] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         insns = self.dis.insns
@@ -497,7 +550,7 @@ class Walker:
                         return None
         slots = {v for v in expr.all_vars() if v.startswith(SLOT)}
         if slots:
-            # a store of a register to the slot defines it; a change of its base ends it
+            # a store of a register to the slot defines it
             ops = _operands(insn)
             if insn.mnemonic == "mov" and insn.mem is not None and insn.mem.size == 8 and len(ops) == 2 and "[" in ops[0] and ops[1] in insn.reg_ops:
                 name, src = _slot_name(_mem_lin(insn)), reg64(ops[1])
@@ -508,7 +561,8 @@ class Walker:
                     slots.discard(name)
             for name in slots:
                 base = _slot_base(name)
-                if _dest(insn) == base or base in self._writes(insn) or insn.mnemonic in ("push", "pop", "leave", "enter"):
+                # a write that may reach it, or a change of its base, ends it
+                if _dest(insn) == base or base in self._writes(insn) or insn.mnemonic in ("push", "pop", "leave", "enter") or _may_write_slot(insn, name, self._frame_escapes(insn.addr)):
                     tok = f"?{name}@{insn.addr:x}"
                     expr = expr.subst(name, Lin.var(tok))
                     if expr is None:
@@ -627,21 +681,20 @@ class Walker:
         the function's own indirect jumps (an interpreter's handlers,
         docs/cases.md JT-18) has no path back to the `lea` that the compiler hoisted to the
         function's start."""
-        frames = self.frames
-        starts = [lo for lo, _ in frames]
-
-        def frame(addr: int) -> tuple[int, int] | None:
-            k = bisect.bisect_right(starts, addr) - 1
-            return frames[k] if k >= 0 and frames[k][0] <= addr < frames[k][1] else None
-
-        first = frame(self.dis.insns[pos].addr)
+        first = self._frame(self.dis.insns[pos].addr)
         if first is None:
             return None
         if (first, reg) not in self.function_constants:
-            self.function_constants[(first, reg)] = self._scan_function_constant(first, reg, frame)
+            self.function_constants[(first, reg)] = self._scan_function_constant(first, reg)
         return self.function_constants[(first, reg)]
 
-    def _scan_function_constant(self, first: tuple[int, int], reg: str, frame) -> int | None:
+    def _frame(self, addr: int) -> tuple[int, int] | None:
+        """The FDE range holding `addr`."""
+        k = bisect.bisect_right(self.frames, (addr, MASK)) - 1
+        return self.frames[k] if k >= 0 and self.frames[k][0] <= addr < self.frames[k][1] else None
+
+    def _function_parts(self, first: tuple[int, int]) -> set[tuple[int, int]]:
+        """`first` and the FDE ranges its direct jumps enter (GCC's cold parts)."""
         todo, parts = [first], set()
         while todo:
             f = todo.pop()
@@ -650,9 +703,25 @@ class Walker:
             parts.add(f)
             for insn in self.dis.between(*f):
                 if insn.target is not None and insn.flow in (Flow.JMP, Flow.JCC) and not f[0] <= insn.target < f[1]:
-                    g = frame(insn.target)
+                    g = self._frame(insn.target)
                     if g is not None:
                         todo.append(g)
+        return parts
+
+    def _frame_escapes(self, addr: int) -> bool:
+        """The function holding `addr` puts an address in its stack frame into a register
+        (`lea 0x10(%rsp),%rdi`, `mov %rsp,%rsi`; not the `mov %rsp,%rbp` of its prologue), so
+        a callee or a store through another register may write its spill slots (JT-20). A
+        function without an FDE counts as one that does."""
+        first = self._frame(addr)
+        if first not in self.escapes:
+            self.escapes[first] = first is None or any(
+                _takes_frame_address(insn) for f in self._function_parts(first) for insn in self.dis.between(*f)
+            )
+        return self.escapes[first]
+
+    def _scan_function_constant(self, first: tuple[int, int], reg: str) -> int | None:
+        parts = self._function_parts(first)
         values: set[int] = set()
         for f in parts:
             insns = self.dis.between(*f)
