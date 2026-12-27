@@ -45,12 +45,11 @@ __asm__(".text\n.p2align 4\n.hidden helper_tiny, helper_next\n.globl helper_tiny
         ".type helper_tiny, @function\nhelper_tiny:\n.cfi_startproc\nmov %edi, %eax\nret\n.cfi_endproc\n.size helper_tiny, .-helper_tiny\n"
         ".type helper_next, @function\nhelper_next:\n.cfi_startproc\nlea 100(%rdi), %rax\nret\n.cfi_endproc\n.size helper_next, .-helper_next\n.p2align 4\n");
 
-/* helper_move(x, slot, to): changes the return address at slot, as an engine that moved its code
-   does: 2 bytes on, or to `to`. pcre2_move_8(to): changes its own. */
-long helper_move(long x, long *slot, long to);
-__asm__(".text\n.p2align 4\n.hidden helper_move\n.globl helper_move, pcre2_move_8\n"
-        ".type helper_move, @function\nhelper_move:\n.cfi_startproc\ntest %rdx, %rdx\njne 1f\naddq $2, (%rsi)\nret\n1: mov %rdx, (%rsi)\nret\n.cfi_endproc\n.size helper_move, .-helper_move\n"
-        ".p2align 4\n.type pcre2_move_8, @function\npcre2_move_8:\n.cfi_startproc\nmov %rdi, (%rsp)\nret\n.cfi_endproc\n.size pcre2_move_8, .-pcre2_move_8\n.p2align 4\n");
+/* helper_move(x, slot): changes the return address at slot, 2 bytes on, as V8 does when it moved the
+   JIT code that called a function (docs/cases.md JIT-26). PCRE2 never does. */
+long helper_move(long x, long *slot);
+__asm__(".text\n.p2align 4\n.hidden helper_move\n.globl helper_move\n"
+        ".type helper_move, @function\nhelper_move:\n.cfi_startproc\naddq $2, (%rsi)\nret\n.cfi_endproc\n.size helper_move, .-helper_move\n.p2align 4\n");
 
 static unsigned char *movabs(unsigned char *c, int reg, uint64_t v) {
     *c++ = 0x48;
@@ -92,9 +91,8 @@ void *pcre2_jit_compile_8(int kind, long k, long aux) {
         c = movabs(c, 0, (uint64_t)helper_add);
         *c++ = 0xff; *c++ = 0xe0;                      /* jmp *%rax */
         break;
-    case 6:                                            /* helper_move(x, its return address, aux) */
+    case 6:                                            /* helper_move(x, its return address) */
         *c++ = 0x48; *c++ = 0x8d; *c++ = 0x74; *c++ = 0x24; *c++ = 0xf8; /* lea -8(%rsp), %rsi */
-        c = movabs(c, 2, (uint64_t)aux);
         c = call_rax(movabs(c, 0, (uint64_t)helper_move));
         *c++ = 0x0f; *c++ = 0x0b;                      /* ud2: skipped by the moved return address */
         *c++ = 0xb8; *c++ = 77; *c++ = 0; *c++ = 0; *c++ = 0; /* mov $77, %eax */
@@ -182,7 +180,6 @@ long pcre2_jit_match_tail_8(void *code, long x);
 void pcre2_jit_free_8(void *code);
 void pcre2_set_escape_8(jmp_buf *e);
 void *pcre2_other_alloc_8(int prot);
-void pcre2_move_8(void *to);
 void *py_trampoline_new(void);
 long py_trampoline_call(void *t, long x);
 
@@ -237,17 +234,8 @@ int main(int argc, char **argv) {
         printf("%ld %ld\n", pcre2_jit_match_8(code, 5), pcre2_jit_match_tail_8(code, 7));
     } else if (!strcmp(mode, "tiny")) {
         printf("%ld\n", pcre2_jit_match_8(pcre2_jit_compile_8(5, 0, 0), 7));
-    } else if (!strcmp(mode, "moved")) {
-        void *c = pcre2_jit_compile_8(6, 0, 0);
-        long s = 0;
-        for (int i = 0; i < 1000; i++) s += pcre2_jit_match_8(c, 0);
-        printf("%ld\n", s);
-    } else if (!strcmp(mode, "moved-out")) { /* to static code: a violation */
-        pcre2_jit_match_8(pcre2_jit_compile_8(6, 0, (long)landed), 0);
-        puts("returned");
-    } else if (!strcmp(mode, "moved-static")) { /* static code's own return, into JIT code: a violation */
-        pcre2_move_8(zone);
-        puts("returned");
+    } else if (!strcmp(mode, "moved")) { /* a helper's return address changed, to JIT code: a violation */
+        printf("%ld\n", pcre2_jit_match_8(pcre2_jit_compile_8(6, 0, 0), 0));
     } else if (!strcmp(mode, "nested")) {
         void *outer = pcre2_jit_compile_8(1, 0, (long)code);
         void *outer2 = pcre2_jit_compile_8(1, 0, (long)outer);
@@ -387,7 +375,6 @@ def test_stand_ins_are_engines(progs):
     [
         ("basic", b"16 22\n"),  # an indirect call and a tail call into JIT code, its calls to two helpers
         ("tiny", b"107\n"),  # a helper entered by a 2-byte jump, and the one right after it
-        ("moved", b"77000\n"),  # the return address of a helper changed, to JIT code
         ("nested", b"17 18\n"),  # static -> JIT -> static -> JIT, twice
         ("longjmp", b"longjmp 42, then 16\n"),  # out of a helper, past the JIT frame
         ("signals", b"3450000, signals: 1\n"),  # SIGALRM every 10 us, in JIT code, gates and conversions
@@ -487,9 +474,8 @@ def test_zones_are_bounded(cfi_runtime, progs):
         ("forged", b"CFI violation: JIT call (return address outside its engine's JIT code)"),
         # a handler resumes in JIT code
         ("sigreturn", b"CFI violation: rt_sigreturn into JIT code"),
-        # a helper's return address changed to static code; a static function's changed to JIT code
-        ("moved-out", b"CFI violation: ret (return address changed; shadow stack)"),
-        ("moved-static", b"CFI violation: ret (return address changed; shadow stack)"),
+        # a helper's return address changed, to the same zone: only V8 moves its code (JIT-26)
+        ("moved", b"CFI violation: ret (return address changed; shadow stack)"),
     ],
 )
 @needs_gcc

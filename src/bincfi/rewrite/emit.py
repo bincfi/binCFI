@@ -513,7 +513,7 @@ class Emitter:
         if dead:
             self.out += [*fr.save(a), *dead]
         self.out += self._hooks(self.anchors.before.get(a, ()))
-        kind = self.anchors.rets.get(a)
+        kind = self.anchors.rets.get(a) or jit_emit.ret_routine(self.jit, a)
         if kind == RET_CTX:
             self.stats.kinds["ret_context"] += 1
         elif kind == RET_JUMP:

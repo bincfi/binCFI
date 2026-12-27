@@ -238,15 +238,15 @@ static void jit_gate_miss(u64 r, u64 engine) {
     gs_set(SS_ZENG, engine);
 }
 
-/* A function of an engine module returns to r, and the top entry of the shadow stack says
-   otherwise (runtime/jit.s BINCFI_JIT_MOVED, op 11). An engine that moves its JIT code while a
-   function the code called runs changes that function's return address to follow the code
-   (V8's NativeRegExpMacroAssembler::CheckStackGuardState). The entry follows it if a gate
-   pushed it for JIT code (its twin is the address itself, and that is in no rewritten module)
-   and r is in JIT memory of the same engine. Whoever can change this return address gains
-   nothing JIT code's own returns, which nothing checks, do not give: it goes from code of the
-   engine to code of the engine (as jit_sigreturn). Otherwise the entry stays and the return
-   is a violation. */
+/* The one function of an engine module whose return address the engine changes returns to r,
+   and the top entry of the shadow stack says otherwise (runtime/jit.s __bincfi_jit_ret, op 11):
+   the engine moved the JIT code that called the function while it ran, and changed the return
+   address to follow the code (V8's NativeRegExpMacroAssembler::CheckStackGuardState). The entry
+   follows it if a gate pushed it for JIT code (its twin is the address itself, and that is in no
+   rewritten module) and r is in JIT memory of the same engine. Otherwise the entry stays and
+   the return is a violation. Whoever can change this return address gains nothing JIT code's
+   own returns, which nothing checks, do not give: it goes from code of the engine to code of
+   the engine (as jit_sigreturn). */
 static void jit_moved(u64 r, u64 engine) {
     struct mod m;
     u64 *top = (u64 *)gs_get(SS_SSP), *twin = (u64 *)(gs_get(SS_SSP) + gs_get(SS_TWIN)), old = *top;

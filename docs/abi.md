@@ -110,4 +110,4 @@ bincfi prewarm PROGRAM...       # remakes the copies whose interfaces changed (-
 | Date | Format / field | Version (MIN-CUR) | Kind | Why |
 |---|---|---|---|---|
 | 2026-12-26 | format 12, every field | 1-1 | new | the interface vector replaces "same format" as the rule; the JIT record of 28 bytes (static zones, cases.md JIT-17/18) and everything before it are version 1 |
-| 2026-12-26 | `jit` | 1-2 | additive | an engine module's copy asks the loader about a return address that changed (shadow stack op 11, cases.md JIT-26); copies of version 1 never ask, and report the violation as before |
+| 2026-12-26 | `jit` | 1-2 | additive | V8's copy asks the loader about the changed return address of one function (shadow stack op 11, cases.md JIT-26); copies of version 1 never ask, and report the violation as before |

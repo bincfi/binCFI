@@ -2125,7 +2125,7 @@ HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
     case 9: /* a JIT gate's slow check (runtime/jit.s) */
         jit_gate_miss(a1, a2);
         break;
-    case 11: /* a return address changed in an engine module (runtime/jit.s) */
+    case 11: /* a return address its engine may change (runtime/jit.s) */
         jit_moved(a1, a2);
         break;
     case 10: /* D7: a stack switch; sp[0] = the value loaded, 128 bytes of red zone above */

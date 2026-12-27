@@ -29,7 +29,8 @@ builds). Its facts (docs/design.md "JIT engines" v2):
   - the allowed set A: the functions the module takes the address of, outside the blob. Not its
     exports: unlike PHP's extensions, no module hands libnode's exports to V8 (docs/cases.md
     JIT-16). Not its code-pointer labels: V8's code reaches C++ by calling functions only
-    (JIT-25).
+    (JIT-25);
+  - the one function whose return address V8 changes, by name, and its returns (JIT-26).
 """
 
 from __future__ import annotations
@@ -42,10 +43,13 @@ from pathlib import Path
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.targets import TargetClass
 from bincfi.disasm import Flow
+from bincfi.disasm.insn import TERMINATORS
 from bincfi.jit.core import Allowed, ExecRequest, JitError, taken_functions
 
 V8_BLOB_CODE = "_ZN2v88internal23DefaultEmbeddedBlobCodeEv"  # v8::internal::DefaultEmbeddedBlobCode()
 V8_BLOB_CODE_SIZE = "_ZN2v88internal27DefaultEmbeddedBlobCodeSizeEv"  # v8::internal::DefaultEmbeddedBlobCodeSize()
+# v8::internal::RegExpMacroAssemblerX64::CheckStackGuardState (in v8::internal::regexp since V8 15)
+V8_STACK_GUARD = r"_ZN2v88internal(6regexp)?23RegExpMacroAssemblerX6420CheckStackGuardStateE\w+"
 
 
 class V8BlobError(Exception):
@@ -219,6 +223,39 @@ def member(image) -> bool:
     return _symbol(image, V8_BLOB_CODE) is not None
 
 
+def moving_returns(a: Analysis, functions: tuple[int, ...]) -> tuple[int, ...]:
+    """The `ret`s of CheckStackGuardState, the one C++ function whose return address V8 changes: a
+    running regular expression's code calls it, and it may collect garbage, which can move that
+    code (docs/cases.md JIT-26). JitError unless there is one such function, JIT code may call
+    it, and it returns only by `ret`s of its own: a return binCFI did not find would be a false
+    violation at run time."""
+    found = {s.value for t in (a.image.dynamic_symbols, a.image.static_symbols) for s in t if s.defined and re.fullmatch(V8_STACK_GUARD, s.name)}
+    if len(found) != 1:
+        raise JitError(f"{len(found) or 'no'} functions named RegExpMacroAssemblerX64::CheckStackGuardState, whose return address V8 changes")
+    (f,) = found
+    if f not in functions:
+        raise JitError(f"CheckStackGuardState at {f:#x} is not in the allowed set")
+    frame = lambda x: next(iter(a.eh.frame_entries_containing(x)), None)  # noqa: E731
+    own, todo, seen, rets = frame(f), [f], set(), set()
+    while todo:
+        x = todo.pop()
+        insn, fde = a.dis.at(x), frame(x)
+        if x in seen:
+            continue
+        seen.add(x)
+        if insn is None or fde is None or (insn.flow == Flow.JMP and insn.target is None) or (insn.flow == Flow.RET and fde != own):
+            raise JitError(f"CheckStackGuardState at {f:#x} is left at {x:#x}, not by a `ret` of its own")
+        if insn.flow == Flow.RET:
+            rets.add(x)
+        if insn.flow in (Flow.JMP, Flow.JCC):
+            todo.append(insn.target)  # maybe a cold part, which must not return
+        if insn.flow not in TERMINATORS and insn.end < fde.end:  # a call that ends an FDE does not return
+            todo.append(insn.end)
+    if not rets:
+        raise JitError(f"CheckStackGuardState at {f:#x} has no `ret`")
+    return tuple(sorted(rets))
+
+
 def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
     blob, why = find_v8_blob(a)
     if blob is None:
@@ -230,5 +267,5 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
         raise JitError(f"the V8 blob branches directly to {blob.exits[0]:#x} outside it ({len(blob.exits)} target(s))")
     outside = lambda ts: tuple(t for t in ts if not blob.start <= t < blob.end)  # noqa: E731
     requesters = tuple(sorted({r.ret for r in requests if r.ret is not None}))
-    return Allowed(requesters, outside(taken_functions(a)), zones=((blob.start, blob.end),))
-
+    functions = outside(taken_functions(a))
+    return Allowed(requesters, functions, zones=((blob.start, blob.end),), moved=moving_returns(a, functions))

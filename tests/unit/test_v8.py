@@ -40,6 +40,15 @@ BLOB = """
     ret
     .balign 32, 0xcc
 """
+# V8's CheckStackGuardState, whose return address V8 changes (docs/cases.md JIT-26): its one `ret`
+GUARD_NAME = "_ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm"
+GUARD = """
+    push %rbp
+    xor %eax, %eax
+    pop %rbp
+guard_ret:
+    ret
+"""
 LIBNODE = r"""
     .text
     .globl {code}
@@ -57,6 +66,15 @@ LIBNODE = r"""
 {size_accessor}
     .cfi_endproc
     .size {size}, .-{size}
+
+    .globl {guard_name}
+    .type {guard_name}, @function
+{guard_name}:
+.Lguard:
+    .cfi_startproc
+{guard}
+    .cfi_endproc
+    .size {guard_name}, .-{guard_name}
 
     .type uses_v8, @function
 uses_v8:
@@ -80,6 +98,7 @@ blob_end:
     .balign 8
 blob_code:
     .quad blob
+{guard_taken}
     .section .rodata
     .balign 4
 blob_size:
@@ -97,6 +116,9 @@ def libnode(
     code=V8_BLOB_CODE,
     size=V8_BLOB_CODE_SIZE,
     stub="",
+    guard=GUARD,
+    guard_name=GUARD_NAME,
+    guard_taken="    .quad .Lguard",
 ):
     source = LIBNODE.format(
         code=code,
@@ -105,6 +127,9 @@ def libnode(
         size_accessor=size_accessor,
         caller=caller,
         stub=stub,
+        guard=guard,
+        guard_name=guard_name,
+        guard_taken=guard_taken,
         blob=blob,
         blob_cfi_start=".cfi_startproc" if blob_cfi else "",
         blob_cfi_end=".cfi_endproc" if blob_cfi else "",
@@ -171,7 +196,7 @@ def test_facts_that_do_not_hold(assemble, kwargs, why):
 
 
 def test_reported_by_analyze_and_rewrite(assemble, tmp_path):
-    path = libnode(assemble)
+    path = libnode(assemble, guard_taken="")  # no allowed target: no engine module
     a = analyze(ElfImage.from_path(path))
     blob = symbol(path, "blob")
     assert f"V8            V8 embedded blob at {blob:#x}-" in summary(a)
@@ -212,6 +237,7 @@ def test_v8_engine_module(assemble):
     assert not {symbol(path, V8_BLOB_CODE), symbol(path, V8_BLOB_CODE_SIZE)} & set(jm.entries)
     assert not [t for t in jm.entries if blob <= t < blob_end]
     assert f"static zone {blob:#x}-{blob_end:#x} (64 bytes, runs natively)" in report
+    assert jm.moved == (symbol(path, "guard_ret"),) and report.endswith("; 1 return may follow moved JIT code")
 
 
 def test_v8_engine_without_blob(assemble):
@@ -265,6 +291,9 @@ def test_fixed_address_program_with_hidden_accessors(assemble, frame):
         size_accessor=FRAME.format(size) if frame else size + "\n    ret\n",
         caller="",
         stub="",
+        guard=GUARD,
+        guard_name=GUARD_NAME,
+        guard_taken="    .quad .Lguard",
         blob=BLOB,
         blob_cfi_start="",
         blob_cfi_end="",
@@ -286,3 +315,56 @@ def test_labels_are_not_in_the_allowed_set(assemble):
     jm, report = jit.identify(a)
     assert jm is not None, report
     assert code_labels(a) and jm.labels == () and symbol(path, "uses_v8") in jm.entries
+
+
+COLD = """
+    test %rdi, %rdi
+    je .Lcold
+    test %rsi, %rsi
+    je 1f
+    ret
+1:  pop %rcx
+    push %rcx
+    ret
+"""
+COLD_PART = """
+    .cfi_startproc
+.Lcold:
+    call uses_v8
+    .cfi_endproc
+"""
+
+
+@pytest.mark.parametrize("name", [GUARD_NAME, GUARD_NAME.replace("internal23", "internal6regexp23"), GUARD_NAME[:-1]])
+def test_function_whose_return_address_v8_changes(assemble, name):
+    """docs/cases.md JIT-26: every `ret` of CheckStackGuardState, whatever V8's version calls it,
+    and no other; a cold part that does not return is no way out of it."""
+    from bincfi import jit
+
+    path = libnode(assemble, guard=COLD, guard_name=name, stub=COLD_PART)
+    a = analyze(ElfImage.from_path(path))
+    jm, report = jit.identify(a)
+    assert jm is not None, report
+    f = next(s for s in a.image.static_symbols if s.name == name)
+    rets = [i.addr for i in a.dis.between(f.value, f.value + f.size) if i.mnemonic == "ret"]
+    assert len(rets) == 2 and jm.moved == tuple(rets), report
+
+
+@pytest.mark.parametrize(
+    "kwargs, why",
+    [
+        ({"guard_name": "other_function"}, "no functions named RegExpMacroAssemblerX64::CheckStackGuardState"),
+        ({"guard_taken": ""}, "is not in the allowed set"),
+        ({"guard": "    test %rdi, %rdi\n    je uses_v8\n    ret\n"}, "not by a `ret` of its own"),  # tail calls: their
+        ({"guard": "    jmp uses_v8\n"}, "not by a `ret` of its own"),  # `ret` serves other callers too
+        ({"guard": "    jmp *%rax\n"}, "not by a `ret` of its own"),
+        ({"guard": "    ud2\n"}, "has no `ret`"),
+    ],
+)
+def test_changed_return_address_not_found(assemble, kwargs, why):
+    """A V8 whose changed return address binCFI cannot place is refused at rewrite time: it would
+    be a false violation at run time (docs/cases.md JIT-26)."""
+    from bincfi import jit
+
+    jm, report = jit.identify(analyze(ElfImage.from_path(libnode(assemble, **kwargs))))
+    assert jm is None and report.startswith("v8 engine not supported here (") and why in report, report

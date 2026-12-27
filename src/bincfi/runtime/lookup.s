@@ -226,7 +226,6 @@ __bincfi_ret:
 	mov	8(%rsp), %rcx			# R
 	cmp	(%rax), %rcx
 	jne	.Lbincfi_ss_bad
-.Lbincfi_ss_top:
 	mov	%gs:BINCFI_SS_TWIN, %rcx
 	mov	(%rax,%rcx), %rcx		# R'
 	mov	%rcx, 8(%rsp)			# the original ret pops R'
@@ -236,9 +235,6 @@ __bincfi_ret:
 	mov	-16(%rsp), %rcx
 	ret
 .Lbincfi_ss_bad:
-.if __bincfi_jit_engine
-	BINCFI_JIT_MOVED .Lbincfi_ss_top	# runtime/jit.s
-.endif
 	lea	.Lbincfi_kind_ss(%rip), %rdi
 	jmp	.Lbincfi_report
 	.cfi_endproc

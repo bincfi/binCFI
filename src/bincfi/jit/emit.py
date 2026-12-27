@@ -85,6 +85,12 @@ def gates(jm: JitModule | None, label: Callable[[int], str], site_record: str) -
     return out
 
 
+def ret_routine(jm: JitModule | None, a: int) -> str | None:
+    """The routine that checks the `ret` at a, if not lookup.s's __bincfi_ret: runtime/jit.s's, for
+    a return address the engine may change (Allowed.moved)."""
+    return "__bincfi_jit_ret" if jm is not None and a in jm.moved else None
+
+
 def untabled(jm: JitModule | None) -> tuple[tuple[int, int], ...]:
     """Ranges whose targets stay out of the copy's RET and CALL tables: an engine module's
     static zones. A lookup into one then misses the tables and takes the zone's path (in an

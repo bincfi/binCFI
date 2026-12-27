@@ -3064,33 +3064,46 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
 
 ### JIT-26 V8 changes a C++ function's return address when it moves the regular expression that called it
-- **Transfer:** the return of a static function that JIT code called, back into JIT code
-  (`__bincfi_ret` in an engine module's copy).
+- **Transfer:** the return of one C++ function that JIT code called,
+  `RegExpMacroAssemblerX64::CheckStackGuardState`, back into JIT code.
 - **Where:** every Node 18 to 27 build tried: nodejs.org's eight, Ubuntu 24.04, Debian 13,
   Ubuntu 26.04. Found by Node's `test-worker-heap-snapshot` on 23.11.1: 6 of 40 runs failed
   before the fix, none of 40 after it.
-- **Shape:** the machine code of a running regular expression calls
-  `RegExpMacroAssembler*::CheckStackGuardState` to handle an interrupt. The interrupt can
-  collect garbage, and the collector can move that machine code. V8 then adds the distance to
-  the function's return address on the stack
-  (`NativeRegExpMacroAssembler::CheckStackGuardState`), so the function returns to the same
-  instruction in the new copy.
+- **Shape:** the machine code of a running regular expression calls that function to handle an
+  interrupt. The interrupt can collect garbage, and the collector can move that machine code.
+  V8 then adds the distance to the function's return address on the stack
+  (`NativeRegExpMacroAssembler::CheckStackGuardState`, which it calls), so the function returns
+  to the same instruction in the new copy.
 - **Symptom:** a false violation, "ret (return address changed; shadow stack)": the shadow
   stack still holds the old address.
-- **Fix:** when a return address in an engine module does not match its shadow stack entry, the
-  loader is asked (op 11, runtime/jit.s `BINCFI_JIT_MOVED` → runtime/ldso/jit.c `jit_moved`).
-  It updates the entry, and the return goes on, only if (1) a gate pushed the entry for JIT
-  code of this engine and (2) the new address is in JIT memory of the same engine. Any other
-  change is the violation above.
-- **Why:** execution stays in code of the engine, as in JIT-17. binCFI does not check that the
-  new address is the same instruction as before: it does not know which code V8 moved. So in an
-  opted-in process, someone who can overwrite this return address can choose where in the
-  engine's JIT memory it goes. The JIT code's own return address, on the same stack, is not
-  checked at all, so this gives no new place to go. Returns to static code, and returns of
-  static functions called by static code, are as strict as before.
-- **Test:** `test_jit::test_opted_in_program_runs_its_jit_code[moved]`,
-  `test_violations[moved-out, moved-static]`.
-- **Commit:** the commit "Follow a return address into JIT code its engine moved".
+- **Fix:** jit/engines/v8.py `moving_returns` finds that function by its name, and its `ret`s.
+  They call `__bincfi_jit_ret` (runtime/jit.s) in place of `__bincfi_ret`: when the return
+  address does not match the shadow stack entry, it asks the loader (op 11, runtime/ldso/jit.c
+  `jit_moved`), which updates the entry only if (1) a gate pushed it for JIT code of this
+  engine and (2) the new address is in JIT memory of the same engine. `__bincfi_ret` then
+  checks the return as any other. Every other `ret`, of this module and of the other engines',
+  is as strict as before.
+- **Why this function only:** all 54 violations provoked on the eight nodejs.org versions were
+  at its `ret`. In V8's source (Node 18 to 26 read) the other code that changes return
+  addresses (the collector, the deoptimiser, the debugger) changes those of calls that JIT code
+  or the blob made into native code, which the shadow stack does not hold. The name is in all
+  19 builds looked at (the eight, and the distributions' Node 18 to 22), each with one `ret` and
+  no tail call; a stripped Node 24 or later loses it together with the blob's accessors, so no
+  build that is supported otherwise lacks it. A module without the function, or where it is left
+  by anything but its own `ret`, is refused as an engine at rewrite time (as JIT-20): the
+  alternative is a rare false violation at run time.
+- **What it gives up:** binCFI does not check that the new address is the same instruction as
+  before: it does not know which code V8 moved. So in an opted-in process, someone who can
+  overwrite this function's return address can choose where in the engine's JIT memory it goes.
+  The JIT code's own return address, on the same stack, is not checked at all, so this gives no
+  new place to go.
+- **Test:** `test_jit_v8::test_opted_in_program_runs_the_blob[moved]`,
+  `test_return_address_changed_otherwise` (another function, a change to static code or to the
+  blob, a call from static code: violations), `test_jit::test_violations[moved]` (another
+  engine), `test_v8::test_function_whose_return_address_v8_changes`,
+  `test_changed_return_address_not_found`.
+- **Commit:** the commits "Follow a return address into JIT code its engine moved" and "Only
+  V8's CheckStackGuardState may follow moved JIT code".
 
 ## Open cases and explained residue
 

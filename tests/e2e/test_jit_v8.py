@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """V8 (Node.js 18 and later), whole process in deny mode (jit/engines/v8.py; docs/design.md
-"JIT engines"; docs/cases.md JIT-7, JIT-16, JIT-17).
+"JIT engines"; docs/cases.md JIT-7, JIT-16, JIT-17, JIT-26).
 
 A stand-in libnode.so.109 passes the real engine's fact checks: V8's exported blob accessors
 (the blob's address and its size, as Node 20 and later compile them), an embedded blob in its
 text without FDE whose builtins it calls at addresses it computes from offsets, a builtin
 calling a function the module takes the address of, RWX memory from an mmap (V8's code
 space), and a SIGSEGV handler that sends a load trapping in the blob or in JIT code to a
-landing builtin, as V8's WebAssembly trap handler does. The program using it is opted in to
+landing builtin, as V8's WebAssembly trap handler does, and CheckStackGuardState, whose return
+address V8 changes when it moved the regular expression's code that called it. The program using it is opted in to
 the v8 engine; a twin built from the same source with another build-id is not.
 """
 
@@ -87,6 +88,30 @@ static void *builtin(int i) { return (void *)((const unsigned char *)blob_code()
 
 static long rt_twice(long x) { return 2 * x; } /* a runtime function: its address is taken */
 
+/* stack_guard(slot, to): V8's CheckStackGuardState, which JIT code calls: the code that called it
+   moved, so it changes its return address (at slot) to `to`. rt_move: the same change by another
+   function JIT code may call. leave(to): static code, which calls stack_guard itself. */
+long stack_guard(long *slot, long to) __asm__("_ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm");
+long rt_move(long *slot, long to);
+long leave(long to);
+__asm__(".text\n.p2align 4\n.globl _ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm\n"
+        ".type _ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm, @function\n"
+        "_ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm:\n.cfi_startproc\nmov %rsi, (%rdi)\nmov $5, %eax\nret\n.cfi_endproc\n"
+        ".size _ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm, .-_ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm\n"
+        ".p2align 4\n.hidden rt_move, leave\n.globl rt_move, leave\n.type rt_move, @function\n"
+        "rt_move:\n.cfi_startproc\nmov %rsi, (%rdi)\nmov $5, %eax\nret\n.cfi_endproc\n.size rt_move, .-rt_move\n"
+        ".p2align 4\n.type leave, @function\n"
+        "leave:\n.cfi_startproc\nmov %rdi, %rsi\nlea -8(%rsp), %rdi\ncall _ZN2v88internal23RegExpMacroAssemblerX6420CheckStackGuardStateEPmmmm@PLT\nret\n.cfi_endproc\n.size leave, .-leave\n.p2align 4\n");
+
+/* a regular expression's code: calls f(&its return address, to) */
+static const unsigned char REGEXP[] = {
+    0x48, 0x89, 0xf8,             /* mov %rdi, %rax   (f; to is in %rsi) */
+    0x48, 0x8d, 0x7c, 0x24, 0xf8, /* lea -8(%rsp), %rdi */
+    0xff, 0xd0,                   /* call *%rax */
+    0x0f, 0x0b,                   /* ud2: the code has moved from here */
+};
+static const unsigned char MOVED[] = {0x48, 0x83, 0xc0, 0x01, 0xc3}; /* add $1, %rax; ret */
+
 static __attribute__((noinline)) long c_load(volatile long *p) { return *p; }
 
 static void on_segv(int sig, siginfo_t *si, void *ctx) {
@@ -109,6 +134,18 @@ long node_run(const char *mode) {
     if (code == MAP_FAILED) return -1;
     memcpy(code, "\xff\xe6", 2);              /* jmp *%rsi: into the blob */
     memcpy(code + 16, "\x48\x8b\x07\xc3", 4); /* mov (%rdi), %rax; ret */
+    memcpy(code + 64, REGEXP, sizeof REGEXP);
+    memcpy(code + 256, MOVED, sizeof MOVED);
+    long (*regexp)(long (*)(long *, long), long) = (void *)(code + 64), (*volatile stat)(long) = leave;
+    if (!strcmp(mode, "moved")) {
+        long s = 0;
+        for (int i = 0; i < 1000; i++) s += regexp(stack_guard, (long)(code + 256));
+        return s;
+    }
+    if (!strcmp(mode, "moved-other")) return regexp(rt_move, (long)(code + 256));
+    if (!strcmp(mode, "moved-out")) return regexp(stack_guard, (long)rt_twice);
+    if (!strcmp(mode, "moved-blob")) return regexp(stack_guard, (long)builtin(B_LANDING));
+    if (!strcmp(mode, "moved-static")) return stat((long)(code + 256));
     if (!strcmp(mode, "jit")) return ((long (*)(long, void *))code)(5, builtin(B_ADD1));
     if (!strcmp(mode, "jit-trap")) return ((long (*)(long *))(code + 16))(guard);
     return -2;
@@ -175,6 +212,9 @@ def test_stand_in_is_the_engine(node):
     end = next(s for s in a.image.static_symbols if s.name == "v8_blob_end").value
     assert jm.zones == ((blob, end),), report
     assert not [t for t in jm.entries if blob <= t < end], report
+    guard = next(s for s in a.image.dynamic_symbols if "CheckStackGuardState" in s.name)
+    assert len(jm.moved) == 1 and guard.value < jm.moved[0] < guard.value + guard.size, report
+    assert "1 return may follow moved JIT code" in report
 
 
 def table_keys(copy) -> set[int]:
@@ -212,6 +252,7 @@ def test_no_table_leads_into_the_blob(cfi_runtime, node):
         ("jit", b"6\n"),  # module -> JIT code -> blob
         ("trap", b"-7\n"),  # a load in the blob traps; the handler resumes at the blob's landing pad (V8 12)
         ("jit-trap", b"-7\n"),  # a load in JIT code traps; the same landing pad
+        ("moved", b"6000\n"),  # JIT code moved while CheckStackGuardState ran: its return address follows
     ],
 )
 @needs_gcc
@@ -230,6 +271,23 @@ def test_handler_resuming_ordinary_code_in_the_blob(cfi_runtime, node):
     assert (native.returncode, native.stdout) == (0, b"-7\n"), native
     r = run(cfi_runtime, node["node"], "bad-trap")
     assert r.returncode == -signal.SIGABRT and b"CFI violation: rt_sigreturn into JIT code" in r.stderr, r
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "moved-other",  # another function JIT code calls, its return address changed to JIT code
+        "moved-out",  # CheckStackGuardState's own, changed to static code
+        "moved-blob",  # changed to a builtin: V8 moves JIT code, never its blob
+        "moved-static",  # CheckStackGuardState called by static code, its return address changed to JIT code
+    ],
+)
+@needs_gcc
+def test_return_address_changed_otherwise(cfi_runtime, node, mode):
+    """docs/cases.md JIT-26: the shadow stack follows a changed return address only in
+    CheckStackGuardState, from JIT code to JIT code; any other change is a violation."""
+    r = run(cfi_runtime, node["node"], mode)
+    assert r.returncode == -signal.SIGABRT and b"CFI violation: ret (return address changed; shadow stack)" in r.stderr, r
 
 
 @needs_gcc
