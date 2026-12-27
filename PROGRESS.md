@@ -227,7 +227,13 @@ _Last updated: 2026-12-26 (JIT v2 Phase 3 on branch `jit-v2-phase-3` (PR #21): V
   - **V8's allowed set has no labels (JIT-25):** none in about 1.6 million references of JIT code (Node 20, 22), none in the memory of Node 26 and 27.
   - **Measured:** docs/jit-status.md (8 official versions, 32,926 of Node's tests); the distributions' own Node on 10 roots (workload, both ways); 34 PHP modules of 17 roots analysed, none refused; the JIT tests in those 17 roots.
   - **Suites (host):** unit, e2e, security, modcheck, syscalls and analysis pass; ruff clean.
-  - **Open, found on the way, also on main:** V8 changes a return address when it moves a running regular expression's code: a false violation (jit-status.md N9).
+  - **Found on the way, also on main:** V8 changes a return address when it moves a running regular expression's code: a false violation, fixed next.
+- 2026-12-26: **The shadow stack follows JIT code its engine moved** (branch `jit-return-moved`, on top of the entry above; cases.md JIT-26).
+  - **Cause, seen with gdb in native Node (all eight official versions):** a garbage collection during a regular expression's interrupt moves its machine code, and V8 changes the return address of its C++ function `CheckStackGuardState` by the same distance. Old and new address are both JIT memory, with the same instructions there.
+  - **Fix:** a mismatching return in an engine module's copy asks the loader (op 11, `jit_moved`), which updates the entry if a gate pushed it and the new address is in the same engine's JIT memory. General copies are unchanged.
+  - **Interface:** `jit` 1 to 2, additive (docs/abi.md): old copies keep running, an old loader refuses new engine copies. test_abi's snapshot now also covers the hooks `jit.s` makes.
+  - **Measured (nodejs.org's builds, deny mode, opted in):** a program that provokes it, 10 runs a version: without the fix all eight versions fail (59 of 80 runs); with it 20.20.2, 22.24.0, 23.11.1 and 26.15.1 pass every run and eval C07's workload is as native, both ways; 18, 24, 25 and 27 were still being rewritten at the commit (results in the PR). Node 23's own `test-worker-heap-snapshot`: 6 of 40 runs failed before, none of 40 after.
+  - **Suites:** host unit 346, e2e 281, security and modcheck 56, syscalls and analysis 130 passed; the JIT, interface and shadow-stack tests pass in the 13 tier 1 roots; cross_version.py against main: all 8 combinations as native; `grep -P` opted in with old and new loaders and copies: three run, old loader with new copies is refused ("needs a newer loader").
 
 ## In Progress
 

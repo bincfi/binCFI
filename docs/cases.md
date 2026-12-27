@@ -3063,6 +3063,35 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_v8::test_labels_are_not_in_the_allowed_set`.
 - **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
 
+### JIT-26 V8 changes a C++ function's return address when it moves the regular expression that called it
+- **Transfer:** the return of a static function that JIT code called, back into JIT code
+  (`__bincfi_ret` in an engine module's copy).
+- **Where:** every Node 18 to 27 build tried: nodejs.org's eight, Ubuntu 24.04, Debian 13,
+  Ubuntu 26.04. Found by Node's `test-worker-heap-snapshot` on 23.11.1: 6 of 40 runs failed
+  before the fix, none of 40 after it.
+- **Shape:** the machine code of a running regular expression calls
+  `RegExpMacroAssembler*::CheckStackGuardState` to handle an interrupt. The interrupt can
+  collect garbage, and the collector can move that machine code. V8 then adds the distance to
+  the function's return address on the stack
+  (`NativeRegExpMacroAssembler::CheckStackGuardState`), so the function returns to the same
+  instruction in the new copy.
+- **Symptom:** a false violation, "ret (return address changed; shadow stack)": the shadow
+  stack still holds the old address.
+- **Fix:** when a return address in an engine module does not match its shadow stack entry, the
+  loader is asked (op 11, runtime/jit.s `BINCFI_JIT_MOVED` → runtime/ldso/jit.c `jit_moved`).
+  It updates the entry, and the return goes on, only if (1) a gate pushed the entry for JIT
+  code of this engine and (2) the new address is in JIT memory of the same engine. Any other
+  change is the violation above.
+- **Why:** execution stays in code of the engine, as in JIT-17. binCFI does not check that the
+  new address is the same instruction as before: it does not know which code V8 moved. So in an
+  opted-in process, someone who can overwrite this return address can choose where in the
+  engine's JIT memory it goes. The JIT code's own return address, on the same stack, is not
+  checked at all, so this gives no new place to go. Returns to static code, and returns of
+  static functions called by static code, are as strict as before.
+- **Test:** `test_jit::test_opted_in_program_runs_its_jit_code[moved]`,
+  `test_violations[moved-out, moved-static]`.
+- **Commit:** the commit "Follow a return address into JIT code its engine moved".
+
 ## Open cases and explained residue
 
 - **A function placed right after a call to a noreturn function is a return target.** In

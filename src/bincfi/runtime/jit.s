@@ -70,9 +70,35 @@
 	BINCFI_JIT_JUMP \found, \go, \bad
 .endm
 
+# A return whose top entry does not match (%rax = SSP, %rcx = R; the caller's %rax and %rcx at
+# -8 and -16(%rsp)), in an engine module: the engine may have moved the JIT code that called
+# this function, and changed the return address on the stack to follow it (V8's regular
+# expressions; rt.c op 11 -> runtime/ldso/jit.c jit_moved, which then updates the entry). `again`:
+# compares once more.
+.macro BINCFI_JIT_MOVED again
+	sub	$16, %rsp
+	.cfi_adjust_cfa_offset 16
+	push	%rdi
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	mov	%rcx, %rdi
+	mov	$__bincfi_jit_engine, %esi
+	call	.Lbincfi_jit_moved
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rdi
+	.cfi_adjust_cfa_offset -8
+	add	$16, %rsp
+	.cfi_adjust_cfa_offset -16
+	cmp	(%rax), %rcx
+	je	\again
+.endm
+
 # The gate and its slow check (op 9 of the shadow stack hooks, rt.c -> runtime/ldso/jit.c).
 .macro BINCFI_JIT_ROUTINES
 	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# %rdi = R, %rsi = engine
+	BINCFI_SS_HOOK .Lbincfi_jit_moved, 11		# %rdi = R, %rsi = engine
 
 # JIT code called one of its engine's allowed targets T (jit/core.py): the entry over T's
 # first bytes jumped to T's gate stub, `call __bincfi_jit_gate; nopl T; jmp T'`. 8(%rsp) = R, the

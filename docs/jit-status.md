@@ -41,7 +41,8 @@ supported" until both lists are empty or each item has been decided.
     mappings, so it takes minutes (Node itself, unprotected, takes as long on that profile).
     Only `--prof-process` on a profile made under binCFI is affected.
   - 5 tests of 26.15.1 that load an addon that had not been rewritten (deny mode refuses it).
-  - `test-worker-heap-snapshot` on 23.11.1, once in three runs: a false violation (N9).
+  - `test-worker-heap-snapshot` on 23.11.1: a false violation, since fixed (cases.md JIT-26: 6 of
+    40 runs failed before, none of 40 after).
   - `test-http-outgoing-drain-writable-length` and `test-stream-pipeline` on 27: the native run
     timed out, the one under binCFI passed.
 
@@ -50,7 +51,6 @@ supported" until both lists are empty or each item has been decided.
 |---|-----|--------|-----------------------|
 | N1 | Node 10 and 12: binCFI finds no embedded blob (JIT-7) | `node` stops at start-up, with or without `--jitless` | Ubuntu 20.04 (Node 10) and Debian 11 (Node 12) ship them; both versions are past end of life. Decision so far: not supported |
 | N4 | Native addons that use V8's C++ interface directly (`NODE_MODULE`, NAN): V8's builtins call an addon's callback at its original address, which is not executable | The process stops with SIGSEGV when the addon's function is called: 6 of the 8 such addons of Node's tests that were tried on 26.15.1. The 10 Node-API addons (`napi_*`, node-addon-api) tried there all work | Any application with such a package (built on NAN or V8's headers); how many there are was not measured. Node-API addons are called from C++ code and are not affected. Needs a design: an addon's functions are not in the allowed set |
-| N9 | V8 moves the machine code of a regular expression while it runs (a garbage collection during an interrupt), and changes the return address of its own C++ function to follow it (`NativeRegExpMacroAssembler::CheckStackGuardState`). The shadow stack takes that for an attack | The process stops with a false violation, "ret (return address changed; shadow stack)" | Rare: 1 of about 33,000 runs of Node's tests (a worker's heap snapshot taken while it ran a regular expression). It needs an interrupt that collects garbage and moves code while compiled regex code runs. Every version from 18 to 27 fails when this is provoked; native Node passes |
 | N8 | A stripped build of Node 24 or later whose V8 functions are not exported: no blob is found (JIT-24) | `node` stops at start-up | nodejs.org's builds are not stripped; a container image that strips them is affected |
 | N2 | V8's builtins (the embedded blob, 1.4 to 2 MB) run natively and unchecked in opted-in processes, as its JIT code does (design.md Phase 3 item 6) | A weaker policy inside those processes, by design; the rest of libnode is checked, and the blob is entered only from libnode's own lookups | Every opted-in Node process |
 

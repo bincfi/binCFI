@@ -136,7 +136,7 @@ DEFINITIONS = {
     "jit": [
         ("jit/emit.py", r"(?:HEADER_JIT\w*|RECORD_SIZE) = [^\n]*"),
         ("runtime/ldso/jit.c", r"struct jitrec \{.*?\};"),
-        ("runtime/jit.s", r"[^\n]*__bincfi_link_j\w+[^\n]*"),
+        ("runtime/jit.s", r"[^\n]*(?:__bincfi_link_j\w+|\bBINCFI_SS_HOOK\b)[^\n]*"),
     ],
 }
 
