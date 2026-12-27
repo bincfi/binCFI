@@ -169,7 +169,22 @@ bincfi run ./deploy.sh --dry-run
 
 ### What prewarm finds
 
-A program's dependency list doesn't name the **libraries it loads with `dlopen`** or the **programs it starts**. `prewarm` predicts them and rewrites everything it predicts. A wrong guess costs only rewrite time and store space. A miss means a module the store lacks: `deny` stops the program there, and `warn` runs it unprotected. For each module it takes (the programs, their libraries, and each module found this way, in turn), `prewarm` looks at:
+A program's dependency list doesn't name the **libraries it loads with `dlopen`** or the **programs it starts**. `prewarm` predicts both, and treats them differently, because missing them does different things:
+
+| Not in the store | `warn`, `quiet` | `deny` |
+|---|---|---|
+| A **library** a protected program loads | It is loaded, and the program crashes at the first call into it | The program stops before the library loads (exit 127) |
+| A **program** a protected program starts | It runs normally, unprotected | The same |
+
+So `prewarm` rewrites every library it predicts: a wrong guess costs only rewrite time and store space. It leaves out the programs, says how many, and takes them, with what they need, when you ask with **`--children`**:
+
+```
+note: 4 programs it may start left out (bash, env, nologin, sh): a program without a copy runs unprotected; --children takes them too
+```
+
+Use `--children` for a program whose helpers should be protected as well: git and its commands, tshark and `dumpcap`, apt and its download methods. It can take many more modules (tshark: 843 instead of 325).
+
+For each module it takes (the programs, their libraries, and each module found this way, in turn), `prewarm` looks at:
 
 - **Names in the module's read-only data:**
   - a library name (`libthread_db.so.1`), looked up in the module's RUNPATH, its own directory and the system library path;
@@ -178,7 +193,7 @@ A program's dependency list doesn't name the **libraries it loads with `dlopen`*
   - a directory of plugins (`/usr/lib/x86_64-linux-gnu/sasl2`, PAM's `security`, Wireshark's `extcap`): every library and program in it;
   - a path relative to the install prefix (`lib/gdb`).
 - **A program's private RUNPATH directories**, for the programs you name: every library in them. (A library's RUNPATH is only where the names it holds are looked up: libLLVM's is LLVM's whole library directory.)
-- **Programs next to a program you name**, when its data names them by a bare name: tshark starts `dumpcap`, git starts `less` and `gpg`. Only the programs on the command line get this, so it doesn't spread across `/usr/bin`.
+- **Programs next to a program you name**, when its data names them by a bare name: tshark starts `dumpcap`, git starts `less` and `gpg`. Only the programs on the command line get this, so it doesn't spread across `/usr/bin`, and only those that import a function that starts programs: `ls` holds "ex" and "su" too, as color codes.
 - **Manifests:**
   - The default manifest: what glibc loads itself (the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s).
   - Each built-in manifest whose software is loaded: `perl` when libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
@@ -192,7 +207,7 @@ Each module found says why:
   rewritten   /usr/lib/x86_64-linux-gnu/sasl2/libplain.so.2  (0.3 s)  ["/usr/lib/x86_64-linux-gnu/sasl2" in libsasl2.so.2]
 ```
 
-**Cost.** With an empty store, `bincfi prewarm /usr/bin/curl -j 8` rewrites 335 modules in 34 s, using about 1 GB of memory. 299 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new, and `prewarm` also remembers what it read in each module (`discovery.json` in the store, a cache you can delete), so it scans only the modules that are new to it: 4 s for a first program with about 800 modules, 1 to 2 s for the next ones. Names are still looked up on disk each time, so a plugin you install later is found. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
+**Cost.** With an empty store, `bincfi prewarm /usr/bin/curl` rewrites 306 modules in 29 s (8 at once), using about 1 GB of memory. 270 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new, and `prewarm` also remembers what it read in each module (`discovery.json` in the store, a cache you can delete), so it scans only the modules that are new to it: 4 s for a first program with 800 modules, 1 to 2 s for the next ones. Names are still looked up on disk each time, so a plugin you install later is found. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
 
 Rewrites run in parallel, at most 8 at once and half the machine's cores (`-j N` for another number), as memory allows. Each module's peak memory is estimated from its code size (about 300 bytes per byte of code) and compared with the memory free at that moment, and a module that doesn't fit beside the others runs alone. Each rewrite runs in its own process, which the kernel kills first if memory runs out, so the failure is that module's alone. The largest module you're likely to meet is libLLVM: BFD loads it through LLVM's linker plugin when LLVM is installed. It takes 8 to 13 minutes and about 14 GB of memory. On a smaller machine, leave it out with `--exclude '*/libLLVM*'`. `nm` and `ar` then stop in `deny` mode if they load the plugin.
 
@@ -200,6 +215,7 @@ Rewrites run in parallel, at most 8 at once and half the machine's cores (`-j N`
 
 - `-n` (`--dry-run`) lists what would be rewritten and why, and rewrites nothing.
 - `--exclude GLOB` leaves out matching modules (by name or path), and what only they would bring in: `--exclude '*/libLLVM*'`. Repeat it for more.
+- `--children` also takes the programs they may start.
 - `--no-discover` takes only the programs, their dependencies and the manifests.
 - `--trace` runs a command once and adds every program and library its processes load, children included:
 
@@ -214,7 +230,7 @@ Rewrites run in parallel, at most 8 at once and half the machine's cores (`-j N`
 - library names that come only from configuration files or the user (Python modules a script imports beyond the `python3` manifest, plugins listed in a configuration file outside the plugin directory);
 - programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`).
 
-Such a program runs unprotected with a warning. Such a library stops the program in `deny` mode.
+Such a program runs unprotected with a warning, in every mode. Such a library stops the program in `deny` mode, and crashes it in the others.
 
 ## 5. Make sure nothing runs unprotected
 
@@ -265,7 +281,7 @@ Without a system log (a minimal container), warnings on a non-terminal are dropp
 
 **Child programs run protected too, when the store has them.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script) whose copy is in the store, the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.
 
-This means the store must also hold the programs your program runs. `prewarm` finds the ones a program names by path, in a directory it names, or next to it (section 4, "What prewarm finds"). It can't find the commands a shell script runs. Prewarm them with the script's interpreter, or use `prewarm --trace`:
+This means the store must also hold the programs your program runs. `prewarm --children` finds the ones a program names by path, in a directory it names, or next to it (section 4, "What prewarm finds"). It can't find the commands a shell script runs. Prewarm them with the script's interpreter, or use `prewarm --trace`:
 
 ```bash
 bincfi prewarm /usr/bin/bash /usr/bin/sort /usr/bin/grep /usr/bin/sed
@@ -444,7 +460,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover] [--refresh] [-j N] [-q\|-v]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--children] [--exclude GLOB] [--no-discover] [--refresh] [-j N] [-q\|-v]` | Rewrite programs and every library they load into the store, predicted from their strings, directories and manifests; with `--children`, also the programs they may start. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |

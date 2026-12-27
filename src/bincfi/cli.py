@@ -89,10 +89,11 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         )
     if args.prewarm:
         start = time.monotonic()
+        left_out: dict[str, str] = {}
         try:
             entries = deploy.prewarm(
                 [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
-                discover=not args.no_discover, display=display, loader=args.loader,
+                discover=not args.no_discover, children=args.children, left_out=left_out, display=display, loader=args.loader,
             )
         finally:
             display.close()
@@ -103,6 +104,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             done = sum(e.status == "rewritten" for e in entries)
             took = duration(time.monotonic() - start)
             print(f"  store: {len(entries)} modules ({done} rewritten) in {took}, {root}")
+            if left_out:
+                print(f"  {_children_note(left_out)}")
         return 1 if failed else 0
     if interp is None:
         return 0
@@ -121,6 +124,15 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     return 0
+
+
+def _children_note(left_out: dict[str, str]) -> str:
+    """The programs discovery found and did not take, and what that means."""
+    names = sorted({Path(p).name for p in left_out})
+    shown = ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
+    n = len(left_out)
+    return (f"note: {n} program{'s' if n > 1 else ''} it may start left out ({shown}): a program without a copy runs"
+            " unprotected; --children takes them too")
 
 
 def _manifest(args: argparse.Namespace) -> list[Path]:
@@ -353,6 +365,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     # a file or a pipe gets every module.
     brief = args.quiet or (display.live and sys.stdout.isatty() and not (args.verbose or args.dry_run))
     start = time.monotonic()
+    left_out: dict[str, str] = {}
 
     def show(e) -> None:
         if brief and e.ok:
@@ -379,11 +392,16 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
             skip=args.exclude or (),
             dry_run=args.dry_run,
             refresh=args.refresh,
+            children=args.children,
+            left_out=left_out,
             display=display,
             loader=args.loader,
         )
     finally:
         display.close()
+    if args.dry_run:
+        for p, why in sorted(left_out.items()):
+            print(f"  left out    {p}  [{why}]")
     statuses = ("to rewrite", "rewritten", "cached", "failed", "no build-id", "not found")
     counts = {s: sum(1 for e in entries if e.status == s) for s in statuses}
     found = [e for e in entries if e.found]
@@ -396,6 +414,8 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     if bad := [e for e in found if not e.ok]:
         print(f"note: {len(bad)} modules discovery found could not be rewritten (listed above): the programs"
               " fail only if they load them")
+    if left_out and not args.quiet:
+        print(_children_note(left_out))
     if note := deploy.loader_note():
         print(note)
     from bincfi.jit import optin
@@ -434,8 +454,14 @@ def _add_manifest_options(p: argparse.ArgumentParser) -> None:
         "--no-discover",
         action="store_true",
         help="take only the programs, their dependencies and the manifests: not what discovery finds they may"
-        " load or start (library names, name patterns, paths and plugin directories in their strings, private"
+        " load (library names, name patterns, paths and plugin directories in their strings, private"
         " library directories, built-in manifests of the software they load)",
+    )
+    p.add_argument(
+        "--children",
+        action="store_true",
+        help="also take the programs discovery finds they may start, and what those need (without a store copy a child"
+        " runs unprotected, in every mode)",
     )
 
 
@@ -537,8 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser(
-        "prewarm", help="rewrite into the store everything the programs load or start: dependencies, manifests and"
-        " what discovery predicts"
+        "prewarm", help="rewrite into the store every library the programs load: dependencies, manifests and"
+        " what discovery predicts (with --children, also the programs they may start)"
     )
     p.add_argument(
         "programs", nargs="+", metavar="PROGRAM", help="programs (paths, or names in PATH) or #! scripts (with --trace: one command line)"
@@ -576,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 1
+    if getattr(args, "children", False) and args.no_discover:
+        parser.error("--children takes what discovery finds: it does not go with --no-discover")
     try:
         return args.func(args)
     except PrewarmStopped as stop:

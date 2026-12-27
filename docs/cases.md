@@ -2403,6 +2403,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - Built-in manifests applied by the software loaded (`# applies to:`: perl, python3,
     binutils, gconv).
   - System directories are never taken whole, and a pattern needs 3 characters of its own name.
+  - Since DEP-11 the programs found (tshark's, apt-get's) are taken with `--children` only.
   - `--dry-run` shows each module's reason; `--exclude` drops a module and what only it brings.
   - `--trace CMD` adds what a real run's processes open (LD_AUDIT).
 - **Why:**
@@ -2494,6 +2495,34 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   plugin added or removed since is seen; an upgraded file with its old modification time is read
   again; damaged files; two runs at once; the set is the same as without the memory; a dry run
   makes no store.
+- **Commit:** (this change).
+
+### DEP-11 prewarm followed programs that would never run
+- **Where:** `ls`: 773 modules, of which it needs 8. Its LS_COLORS codes "ex", "su", "sg" and
+  "ln" are also programs in /usr/bin: `ex` is vim, which brings libpython, its manifest and
+  apt's libraries; `su` brings PAM, then systemd. `as` holds "view", "nop" and "eject".
+- **Symptom:** minutes of rewriting for programs the command cannot start. DEP-7 treated a
+  missed program like a missed library, which stops (deny) or crashes (warn) its process.
+- **Fix:**
+  - The programs discovery finds, and what only they bring in, are left out, counted and named
+    in a note; `--children` takes them. Programs named on the command line or found by `--trace`
+    are always taken.
+  - With `--children`, a bare word counts as a program's name only if the program imports a
+    function that starts programs (`discover.STARTS`): exec, spawn, `system`, `popen`, or the
+    equivalent of libpipeline (`man`), GLib, Qt, libuv or APR. A static program may start any.
+  - `discover.is_program`: ET_EXEC or DF_1_PIE. In doubt a library, since that is what must not
+    be missed: libcap's PAM plugin `pam_cap.so` has an interpreter and no soname, `libc.so.6` and
+    `libcap.so.2` have an interpreter.
+- **Why:** a child without a store copy runs as it is, in every mode (user, 2026-12-21,
+  docs/syscalls.md §3), so taking it adds protection but nothing breaks without it. The user
+  chose libraries only by default (2026-12-27). A library's own import of exec says nothing
+  about the program: `ls` links libselinux, which imports `execve`.
+- **Measured** (modules by default; with `--children`; before): ls 269, 273, 773; as 284, 288, 783;
+  curl 306, 310, 335; git 268, 813, 813; man 272, 815, 815; tshark 325, 843, 843. `ls` into an empty
+  store: 14 s (2 minutes before, one job at a time).
+- **Test:** `test_discover.py`: programs left out and named, taken with `--children`; the word rule
+  with and without exec, through a libpipeline stand-in, static; programs and libraries told
+  apart (an interpreter without a soname, libc).
 - **Commit:** (this change).
 
 ## Toolchains and distributions (M5e)

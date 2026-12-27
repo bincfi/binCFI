@@ -2,11 +2,13 @@
 """Proactive prewarm: the modules a program may load with dlopen or start with exec that its
 dependency list does not name (docs/cases.md DEP-7; docs/usage.md, "What prewarm finds").
 
-A module missing from the store stops its process when it loads (deny) or faults at its first
+A library missing from the store stops its process when it loads (deny) or faults at its first
 call (warn), so prewarm errs on the side of rewriting too much: a wrong guess costs rewriting
-time, a missed module costs a failure at run time. `deploy.prewarm_modules(discover=True)`
-applies these sources to every module of the prewarm set, and to every module they bring in,
-until nothing new turns up:
+time, a missed library costs a failure at run time. A missing program costs only its own
+protection: started without a store copy it runs as it is, in every mode (docs/syscalls.md
+§3). So the programs found are taken only on request (`--children`; docs/cases.md DEP-11).
+`deploy.prewarm_modules(discover=True)` applies these sources to every module of the prewarm
+set, and to every module they bring in, until nothing new turns up:
 
 - strings in a module's read-only data:
   - a library name (`libthread_db.so.1` in gdb), looked up as dlopen looks it up: the module's
@@ -17,7 +19,7 @@ until nothing new turns up:
   - a path relative to the module's install prefix (`lib/x86_64-linux-gnu/wireshark/extcap` in
     libwsutil, under /usr);
 - for a program prewarm is given: programs next to it that its strings name by a bare word
-  ("dumpcap" in tshark), and its private library directories (RUNPATH entries outside the
+  ("dumpcap" in tshark), if it can start programs at all (`STARTS`), and its private library directories (RUNPATH entries outside the
   system's), as plugin directories (a library's RUNPATH only resolves the names it holds:
   libLLVM's is LLVM's whole library directory);
 - a plugin directory: the ELF programs and libraries in it, one level down; never a directory
@@ -45,6 +47,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from bincfi.elf import ElfImage
+from bincfi.elf.constants import DF_1_PIE
 
 PRINTABLE = bytes(range(0x20, 0x7F))
 SO_NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.so(?:\.[0-9]+)*")
@@ -272,6 +275,34 @@ def resolve(s: str, dirs: tuple[str, ...], prefixes: list[str]) -> list[str]:
 WORD = re.compile(rb"[a-z][a-z0-9_.+-]{1,40}")  # a program's name, as a string of its own
 
 
+# Functions that start a program, or a library's equivalent (libpipeline: man; GLib, Qt,
+# libuv, APR). A program that imports none of them starts nothing itself, and its strings are
+# not program names: ls holds "ex", "su", "sg" and "ln" as LS_COLORS codes.
+STARTS = re.compile(
+    r"(exec[lv]p?e?|execveat|execvpe|fexecve|posix_spawnp?|system|popen|pipeline_\w+|pipecmd_\w+|"
+    r"g_spawn_(?!close_pid|check)\w+|g_subprocess_\w+|g_app_info_launch\w*|_ZN8QProcess\w+|uv_spawn|apr_proc_create)"
+)
+
+
+def starts_programs(image: ElfImage) -> bool:
+    """Whether the program can start another itself. A static one imports nothing: it may."""
+    symbols = image.dynamic_symbols
+    return not symbols or any(not s.defined and STARTS.fullmatch(s.name) for s in symbols)
+
+
+def is_program(path: str | os.PathLike, image: ElfImage | None = None) -> bool:
+    """Whether the file is started with exec rather than loaded with dlopen. In doubt a library,
+    which must not be missed: libc.so.6 and libcap.so.2 have an interpreter (they print a
+    banner), and libcap's PAM plugin, pam_cap.so, has one and no soname."""
+    try:
+        image = image or ElfImage.from_path(path)
+        if image.elf_type == "ET_EXEC" or image.flags_1 & DF_1_PIE:
+            return True
+        return image.interp is not None and image.soname is None and ".so" not in os.path.basename(path)
+    except Exception:  # not a module we can read
+        return False
+
+
 def words(image: ElfImage) -> set[str]:
     """The strings of a program that could be the bare name of another program."""
     out = set()
@@ -290,9 +321,9 @@ class Facts:
     names resolve to is looked up on disk in every run, so a plugin installed later is found."""
 
     strings: tuple[str, ...] = ()  # those that may name a module (`strings`)
-    words: tuple[str, ...] = ()  # of a program: those that may name another (`words`)
+    words: tuple[str, ...] = ()  # of a program that can start others: those that may name one (`words`)
     runpath: tuple[str, ...] = ()
-    program: bool = False  # it has an interpreter: a program, not a library
+    program: bool = False  # `is_program`
     soname: str | None = None
     build_id: str | None = None
 
@@ -300,10 +331,10 @@ class Facts:
     def read(cls, path: str) -> Facts:
         try:
             image = ElfImage.from_path(path)
-            program = image.interp is not None
+            program = is_program(path, image)
             return cls(
                 strings=tuple(sorted(strings(image))),
-                words=tuple(sorted(words(image))) if program else (),
+                words=tuple(sorted(words(image))) if program and starts_programs(image) else (),
                 runpath=tuple(image.runpath),
                 program=program,
                 soname=image.soname,
@@ -323,7 +354,7 @@ class Memory:
     the change time). The file is a cache: one that is missing, damaged or of another version is
     ignored and made again. `path` None: remember within this process only."""
 
-    VERSION = 1  # of the facts and the way they are read (`strings`, `words`): bump when either changes
+    VERSION = 2  # of the facts and the way they are read (`strings`, `words`): bump when either changes
 
     def __init__(self, path: Path | None = None):
         self.path = path

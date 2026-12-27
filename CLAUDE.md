@@ -74,7 +74,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
 | JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
 | Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
-| Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
+| Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `is_program`, `starts_programs`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
 | Prewarm's scheduling (processes, memory, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `default_jobs` |
 | Progress display | progress.py `Progress` (`plan`, `begin`, `stage`, `end`; `one` for a command's own rewrite); a rewrite reports through `rewrite(stage=)` |
 | CLI | cli.py `main` and its `cmd_*` functions; jit/cli.py `cmd_jit` |
@@ -125,9 +125,10 @@ BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (o
                                  # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
-uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N] [--refresh] [-q|-v]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
+uv run bincfi prewarm /usr/bin/perl --manifest perl [--children] [--store DIR] [-j N] [--refresh] [-q|-v]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
                                  # plus what discovery predicts (discover.py: strings, plugin dirs, RUNPATH, siblings; -n shows why;
-                                 # --exclude GLOB, --no-discover); --trace -- CMD ARGS: what a real run loads (LD_AUDIT)
+                                 # --exclude GLOB, --no-discover): the libraries; --children: also the programs it may start (without a copy
+                                 # they run unprotected in every mode); --trace -- CMD ARGS: what a real run loads and starts (LD_AUDIT)
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8):

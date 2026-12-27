@@ -508,14 +508,18 @@ def prewarm_modules(
     skip: Iterable[str] = (),
     display: Progress = SILENT,
     memory: discover_mod.Memory | None = None,
+    children: bool = False,
+    left_out: dict[str, str] | None = None,
 ) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
     programs it runs (`script_programs`: its interpreter; for `env`, the command).
 
-    With `discover`, also what the set may load with dlopen or start with exec, by the sources
+    With `discover`, also what the set may load with dlopen, by the sources
     in bincfi/discover.py, applied again to what they bring in until nothing new turns up,
-    and the built-in manifests whose software is in the set (`auto_manifests`); `extra`:
+    and the built-in manifests whose software is in the set (`auto_manifests`). The programs it
+    may start with exec are taken with `children`; otherwise `left_out` is filled with them
+    (path -> why), and what only they would bring in stays out (DEP-11). `extra`:
     (path, why) to add the same way (`bincfi prewarm --trace`). `found` is filled with
     realpath (or `?name`) -> why, for each module only discovery brought in (docs/cases.md
     DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
@@ -560,6 +564,7 @@ def prewarm_modules(
     for path, why in extra:
         add(Path(path), why)
     memory = memory or discover_mod.Memory()
+    programs_left: dict[str, tuple[str, str]] = {}  # that the set may start: realpath -> (path, why)
     if discover:
         disc = discover_mod
         pending += [p for _, p in out.values() if p is not None]
@@ -572,8 +577,13 @@ def prewarm_modules(
                 if real in scanned:
                     continue
                 scanned.add(real)
-                display.finding("Finding libraries", f"{len(out)} found", f"scanning {os.path.basename(real)}")
+                what = "Finding libraries and programs" if children else "Finding libraries"
+                display.finding(what, f"{len(out)} found", f"scanning {os.path.basename(real)}")
                 for cand, why in disc.module_candidates(path, real in named, memory):
+                    if not children and (key := os.path.realpath(cand)) not in out and disc.is_program(key):
+                        if not (skip and skipped(cand.name, cand, key)):
+                            programs_left.setdefault(key, (str(cand), why))
+                        continue
                     pending += add(cand, why)
             if len(out) >= disc.MAX_MODULES:
                 why_of["?"] = f"discovery stopped at {disc.MAX_MODULES} modules"
@@ -587,6 +597,8 @@ def prewarm_modules(
     if any(path is None for _, path in out.values()):
         sonames = {memory.facts(os.path.realpath(path)).soname for _, path in out.values() if path is not None}
         out = {k: v for k, v in out.items() if v[1] is not None or v[0] not in sonames}
+    if left_out is not None:
+        left_out.update(v for k, v in programs_left.items() if k not in out)
     if found is not None:
         found.update((k, w) for k, w in why_of.items() if k in out or k == "?")
     return list(out.values())
@@ -824,12 +836,14 @@ def prewarm(
     dry_run: bool = False,
     refresh: bool = False,
     display: Progress = SILENT,
+    children: bool = False,
+    left_out: dict[str, str] | None = None,
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
     first, as memory allows (`_put_parallel`). Modules with the same build-id are rewritten once. `exclude`: files to leave out
-    (a program `bincfi rewrite` has just written a copy of). `discover`, `extra` and `skip`: as in
+    (a program `bincfi rewrite` has just written a copy of). `discover`, `extra`, `skip`, `children` and `left_out`: as in
     `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
     rewrite nothing (status "to rewrite"). `progress` is called with each entry when it is
     settled; `display` shows what is being done (progress.py). `rewrite_options` go to
@@ -843,7 +857,8 @@ def prewarm(
     try:
         with display.ticking():
             modules = prewarm_modules(
-                programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display, memory=memory
+                programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display, memory=memory,
+                children=children, left_out=left_out,
             )
     finally:  # stopped half-way too: what was read stays read
         if root.is_dir() or not dry_run:

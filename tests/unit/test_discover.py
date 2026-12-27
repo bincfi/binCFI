@@ -14,7 +14,8 @@ import pytest
 
 from bincfi import deploy, discover, store
 from bincfi.cli import main
-from tests.system import system_lib
+from bincfi.elf import ElfImage
+from tests.system import static_lib, system_lib
 
 
 def _cc(out: Path, source: str, *flags: str) -> Path:
@@ -107,14 +108,77 @@ def test_auto_manifests():
 
 def test_siblings_of_a_named_program(tmp_path):
     """A program prewarm is given may run programs next to it by a bare name (tshark's dumpcap):
-    taken for named programs only."""
+    taken for named programs only, and only if the program can start others (DEP-11): ls holds
+    "ex" and "su" as LS_COLORS codes. man starts groff through libpipeline."""
     d = tmp_path / "bin"
     d.mkdir()
-    _cc(d / "companion", "int main(void) { return 0; }\n")
-    main_prog = _cc(d / "prog", '__attribute__((used)) const char *n = "companion";\nint main(void) { return 0; }\n')
-    named = {os.path.realpath(p) for p, _ in discover.module_candidates(main_prog, named=True)}
-    assert os.path.realpath(d / "companion") in named
-    assert os.path.realpath(d / "companion") not in {os.path.realpath(p) for p, _ in discover.module_candidates(main_prog)}
+    companion = _cc(d / "companion", "int main(void) { return 0; }\n")
+    body = '__attribute__((used)) const char *n = "companion";\n'
+
+    def finds(prog: Path, named: bool = True) -> bool:
+        return os.path.realpath(companion) in {os.path.realpath(p) for p, _ in discover.module_candidates(prog, named=named)}
+
+    starts = _cc(d / "starts", body + "#include <unistd.h>\nint main(void) { return execlp(n, n, (char *)0); }\n")
+    assert finds(starts) and not finds(starts, named=False)
+    assert not finds(_cc(d / "colors", body + "#include <stdio.h>\nint main(void) { return puts(n); }\n"))
+    _cc(tmp_path / "libpipeline.so", "int pipeline_run(const char *n) { return 0; }\n", "-shared", "-fPIC")
+    pager = body + "int pipeline_run(const char *);\nint main(void) { return pipeline_run(n); }\n"
+    assert finds(_cc(d / "pager", pager, str(tmp_path / "libpipeline.so")))
+    if static_lib("libc.a").exists():
+        static = _cc(d / "static", "int main(void) { return 0; }\n", "-static")
+        assert discover.starts_programs(ElfImage.from_path(static))  # imports nothing: it may
+
+
+def test_programs_and_libraries(tmp_path):
+    """In doubt a library: a missed one breaks the program (DEP-11). libcap's PAM plugin has an
+    interpreter and no soname, libc.so.6 an interpreter."""
+    main_c = "int main(void) { return 0; }\n"
+    interp = '__attribute__((section(".interp"), used)) const char i[] = "/lib64/ld-linux-x86-64.so.2";\nint f(void) { return 1; }\n'
+    assert discover.is_program(_cc(tmp_path / "pie", main_c, "-pie", "-fPIE"))
+    assert discover.is_program(_cc(tmp_path / "fixed", main_c, "-no-pie"))
+    assert not discover.is_program(_cc(tmp_path / "pam_x.so", interp, "-shared", "-fPIC"))
+    assert not discover.is_program(system_lib("libc.so.6"))
+    assert not discover.is_program(tmp_path / "pie.c")
+
+
+def test_programs_are_left_out_unless_asked_for(tree):
+    """By default the libraries only, with the programs it may start named apart; what only
+    they would bring in stays out too. With `children`, all of it (docs/cases.md DEP-11)."""
+    helper, plugins = tree["helper"], tree["plugin"].parent
+    _cc(helper, f'__attribute__((used)) const char *n = "{tree["priv"]}";\nint main(void) {{ return 0; }}\n')
+    main_lib = _lib(tree["main"].parent / "libsecond.so", str(plugins), str(helper))
+
+    def run(**options) -> tuple[set[str], dict[str, str]]:
+        left: dict[str, str] = {}
+        mods = deploy.prewarm_modules([main_lib], discover=True, left_out=left, **options)
+        return {os.path.realpath(p) for _, p in mods if p is not None}, left
+
+    real = {k: os.path.realpath(p) for k, p in {**tree, "phelper": plugins / "phelper"}.items()}
+    got, left = run()
+    assert {real["plugin"], real["deep"]} <= got and not {real["helper"], real["phelper"], real["priv"]} & got
+    assert {str(helper), str(plugins / "phelper")} <= set(left) and left[str(helper)] == f'"{helper}" in libsecond.so'
+    got, left = run(children=True)
+    assert {real["plugin"], real["deep"], real["helper"], real["phelper"], real["priv"]} <= got and left == {}
+    assert str(helper) not in run(skip=["helper"])[1]  # excluded: not worth a note
+    left = {}
+    named = deploy.prewarm_modules([main_lib, helper], discover=True, left_out=left)  # given on the command line
+    assert helper in [p for _, p in named] and str(helper) not in left
+
+
+def test_children_on_the_command_line(tree, cfi_runtime, tmp_path, capsys):
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    base = ["prewarm", str(tree["main"]), "--store", str(root), "--no-default-manifest", "-n"]
+    assert main(base) == 0
+    out = capsys.readouterr().out
+    assert f"  left out    {tree['helper']}  [" in out, out
+    assert f"to rewrite  {tree['helper']}" not in out and "it may start left out (" in out and "--children takes them too" in out, out
+    assert main([*base, "--children"]) == 0
+    out = capsys.readouterr().out
+    assert f"to rewrite  {tree['helper']}" in out and "left out" not in out, out
+    with pytest.raises(SystemExit):
+        main([*base, "--children", "--no-discover"])
+    assert "does not go with --no-discover" in capsys.readouterr().err
 
 
 def _scans(monkeypatch) -> list[str]:
