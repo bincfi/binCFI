@@ -83,6 +83,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             print(f"  interpreter: {interp}")
     if interp is not None and not Path(interp).exists():
         print(f"bincfi: note: {interp} is not installed yet: run `sudo bincfi install-loader`", file=sys.stderr)
+    elif interp is not None and (note := deploy.loader_note(Path(interp))):
+        print(f"bincfi: {note}", file=sys.stderr)
     if Path(args.elf).stat().st_mode & 0o6000:
         print(
             "bincfi: note: the original is setuid/setgid, the copy is not: an administrator grants that"

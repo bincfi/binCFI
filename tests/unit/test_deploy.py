@@ -480,6 +480,17 @@ def test_large_modules_run_last_and_are_announced(monkeypatch, tmp_path):
     assert max(a for a, _ in spans.values()) < min(b for _, b in spans.values()), spans
 
 
+def test_rewrite_names_a_loader_of_another_bincfi(built, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """An older loader refuses copies with newer interfaces (docs/abi.md), and `ls` then crashed
+    without a word: `rewrite` says so, as `prewarm` does."""
+    cmd = ["rewrite", str(built["prog"]), "-o", str(tmp_path / "copy"), "--loader", str(cfi_runtime.short_loader), "-q"]
+    assert main(cmd) == 0 and "was made by" not in capsys.readouterr().err
+    monkeypatch.setattr(abi, "made_by", lambda: "binCFI 0123456789abcdef")
+    assert main(cmd) == 0
+    err = capsys.readouterr().err
+    assert f"note: the binCFI loader {cfi_runtime.short_loader} was made by" in err and "install-loader" in err, err
+
+
 def test_rewrite_exclude(prog_with_lib, cfi_runtime, tmp_path):
     """`bincfi rewrite --prewarm` takes --exclude, as `prewarm` does (DEP-12)."""
     root = tmp_path / "store"

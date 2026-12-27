@@ -2544,6 +2544,10 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Why:** nothing is skipped (user, 2026-12-27): without libLLVM `nm` and `ar` stop (deny) or
   crash (warn), tested. Per byte of code, every measured module above 1 MB takes 256 to 305 bytes,
   so one factor is enough once code is what is counted.
+- **Measured** (2026-12-27, 16 GB of memory, 11 GB of it free): `bincfi rewrite /usr/bin/as -o as.cfi
+  --prewarm` into an empty store: 283 modules in 584 s, the other 282 before libLLVM started; libLLVM
+  peaked at 16.2 GB (12.2 resident, 4.0 swapped; estimate 18); never more than 1.4 s without a change
+  on the screen. `as`, `nm`, `ar` and `objdump` then give the originals' output in warn and deny mode.
 - **Test:** `test_deploy.py`: large modules last and alone, the notices, none when quiet, largest
   first when there is room; the estimates against six measured peaks; read-only data in an
   executable segment; `rewrite --exclude`.
@@ -3257,7 +3261,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   `r_brk` and the SystemTap probes are in the original code, so gdb does not see library
   loads under the binCFI loader. This is part of M7 (`.bincfi.map`).
 - **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is slow in the
-  Python rewriter: 8 to 13 minutes and more than 14 GB (DEP-12). Phase 2.
+  Python rewriter: 8 to 13 minutes and 16 GB (DEP-12). Phase 2.
 
 ### Known gaps after M5b (2026-12-21)
 

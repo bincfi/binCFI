@@ -370,7 +370,7 @@ REWRITE_MEMORY = 1536 << 20
 # executable sections -> peak RSS: gconv's UTF-16.so 8 KB -> 36 MB, libstdc++ 1.3 MB -> 0.41 GB,
 # libc 1.6 MB -> 0.48 GB, python3.12 3.0 MB -> 0.91 GB, libcrypto 3.4 MB -> 0.96 GB, gdb 5.8 MB
 # -> 1.7 GB, libjvm 15 MB -> 4.5 GB, node 18 24 MB -> 7.1 GB, node 24 44 MB -> 12.4 GB; libicudata
-# (no code, a 31 MB file) -> 0.18 GB. libLLVM, 57 MB -> 14.6 GB, had the machine's 16 GB and swapped.
+# (no code, a 31 MB file) -> 0.18 GB; libLLVM 57 MB -> 16.2 GB, 4 GB of it swapped.
 REWRITE_BASE = 48 << 20
 REWRITE_PER_FILE_BYTE = 5
 REWRITE_PER_CODE_BYTE = 300
