@@ -26,6 +26,8 @@ SIZE_ACCESSOR = """
     mov (%rax), %eax
     ret
 """
+# the same in a frame (builds that keep frame pointers)
+FRAME = "    push %rbp\n    mov %rsp, %rbp\n{}\n    pop %rbp\n    ret\n"
 # the blob: V8's builtins, reached at computed addresses (an internal call, int3 padding), no FDE
 BLOB = """
     push %rbp
@@ -70,9 +72,9 @@ uses_v8:
 blob:
 {blob_cfi_start}
 {blob}
-{blob_cfi_end}
 blob_end:
     int3
+{blob_cfi_end}
 
     .section .data.rel.ro, "aw"
     .balign 8
@@ -157,7 +159,7 @@ def test_module_without_the_accessors(assemble):
     [
         ({"code_accessor": "    xor %eax, %eax\n    ret\n"}, f"{V8_BLOB_CODE} is no load of a variable"),
         ({"size_accessor": "    mov blob_size(%rip), %rax\n    ret\n"}, f"{V8_BLOB_CODE_SIZE} is no load of a variable"),
-        ({"blob_cfi": True}, "an FDE covers"),
+        ({"blob_cfi": True}, "and code outside the blob"),
         ({"caller": "    call blob"}, "branches to"),
         # a target inside one of the blob's instructions: the disassembler leaves a gap there
         ({"caller": "    jmp blob+5"}, "is not decoded (branch into an instruction"),
@@ -206,7 +208,7 @@ def test_v8_engine_module(assemble):
     assert jm is not None and jm.engine.name == "v8", report
     blob, blob_end = symbol(path, "blob"), symbol(path, "blob_end")
     assert jm.zones == ((blob, blob_end),)
-    assert symbol(path, "uses_v8") in jm.entries
+    assert symbol(path, "uses_v8") in jm.entries and not jm.labels
     assert not {symbol(path, V8_BLOB_CODE), symbol(path, V8_BLOB_CODE_SIZE)} & set(jm.entries)
     assert not [t for t in jm.entries if blob <= t < blob_end]
     assert f"static zone {blob:#x}-{blob_end:#x} (64 bytes, runs natively)" in report
@@ -230,3 +232,57 @@ def test_v8_engine_with_a_blob_exit(assemble):
     assert jm is None, report
     assert report.startswith("v8 engine not supported here (the V8 blob branches directly to"), report
     assert f"{symbol(path, 'uses_v8'):#x} outside it (1 target(s))" in report
+
+
+def test_fde_inside_the_blob(assemble):
+    """docs/cases.md JIT-24: V8 15 gives JSEntry and its variants FDEs of their own."""
+    entry = "    .cfi_startproc\n    push %rbx\n    pop %rbx\n    ret\n    .cfi_endproc\n    .balign 32, 0xcc\n"
+    path = libnode(assemble, blob=BLOB + entry + BLOB.replace("1f", "2f").replace("1:", "2:"))
+    found, why = blob_of(path)
+    assert found is not None and (found.start, found.end) == (symbol(path, "blob"), symbol(path, "blob_end")), why
+
+
+def test_accessors_with_a_frame(assemble):
+    """docs/cases.md JIT-24: nodejs.org's builds since Node 25 keep frame pointers."""
+    path = libnode(
+        assemble,
+        code_accessor=FRAME.format("    lea blob(%rip), %rax"),
+        size_accessor=FRAME.format("    lea blob_size(%rip), %rax\n    mov (%rax), %eax"),
+    )
+    found, why = blob_of(path)
+    assert found is not None and (found.start, found.end) == (symbol(path, "blob"), symbol(path, "blob_end")), why
+
+
+@pytest.mark.parametrize("frame", [False, True])
+def test_fixed_address_program_with_hidden_accessors(assemble, frame):
+    """docs/cases.md JIT-24: nodejs.org's Node 20 to 25 return `mov $blob,%eax`; since 24 V8's
+    functions are named in .symtab only."""
+    load, size = "    mov $blob, %eax", "    mov blob_size(%rip), %eax"
+    source = LIBNODE.format(
+        code=V8_BLOB_CODE,
+        size=V8_BLOB_CODE_SIZE,
+        code_accessor=FRAME.format(load) if frame else load + "\n    ret\n",
+        size_accessor=FRAME.format(size) if frame else size + "\n    ret\n",
+        caller="",
+        stub="",
+        blob=BLOB,
+        blob_cfi_start="",
+        blob_cfi_end="",
+    )
+    path = assemble(source + "\n    .text\n    .globl _start\n_start:\n    ret\n", kind="exec")
+    image = ElfImage.from_path(path)
+    assert not image.is_position_independent and not [s for s in image.dynamic_symbols if s.name == V8_BLOB_CODE]
+    found, why = blob_of(path)
+    assert found is not None and (found.start, found.end) == (symbol(path, "blob"), symbol(path, "blob_end")), why
+
+
+def test_labels_are_not_in_the_allowed_set(assemble):
+    """docs/cases.md JIT-25: V8's code reaches C++ by calling functions only."""
+    from bincfi import jit
+    from bincfi.jit.core import code_labels
+
+    path = libnode(assemble, caller="    lea uses_v8(%rip), %rax\n    lea 1f(%rip), %rcx\n    jmp *%rcx\n1:  nop")
+    a = analyze(ElfImage.from_path(path))
+    jm, report = jit.identify(a)
+    assert jm is not None, report
+    assert code_labels(a) and jm.labels == () and symbol(path, "uses_v8") in jm.entries

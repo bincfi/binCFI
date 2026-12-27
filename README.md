@@ -46,7 +46,7 @@ In development; release 0.2.0 has milestones M0–M5, M5b, M5c and M5e:
 - **Code addresses passed to and from the kernel follow fixed rules:** signal handlers, signal return, rseq critical sections and the vDSO ([docs/syscalls.md](docs/syscalls.md) §0). Programs can unwind out of signal handlers.
 - **Child programs are followed through `exec`** (`system`, `popen`, `posix_spawn`, scripts) when the store has them; others run as they are.
 - **`/proc/self/exe`** names the program.
-- **Generated code** (JITs) isn't supported (refused in deny mode); libffi closures (python `ctypes`) work.
+- **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT and Node.js 18 and later (V8). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
 Next: a software shadow stack that works like CET's, with strict returns and no table fallback (M5d). Then on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
 

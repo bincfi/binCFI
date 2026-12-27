@@ -8,11 +8,11 @@ blob has no FDE and no symbol, and the only code pointer to it is its start: bin
 analysis finds none of V8's entry points in it, and the call from C++ into JSEntry is a
 violation in every process, `node --jitless` included.
 
-Finding the blob takes V8's own facts, and V8 exports them (libnode, Node.js's library): two
-accessors, `v8::internal::DefaultEmbeddedBlobCode()` and `DefaultEmbeddedBlobCodeSize()`,
+Finding the blob takes V8's own facts, and V8 exports them (libnode, Node.js's library), or
+names them in .symtab (nodejs.org's builds since Node 24; JIT-24): two accessors, `v8::internal::DefaultEmbeddedBlobCode()` and `DefaultEmbeddedBlobCodeSize()`,
 each a load of a variable (the blob's start, a relocated pointer; its size, a 32-bit
 constant). The range they give is then checked against the binary: it lies in the
-file-backed part of an executable segment, no FDE covers any of it, all of it is decoded, and
+file-backed part of an executable segment, no FDE crosses its ends, all of it is decoded, and
 no instruction outside it branches into it directly. A module whose facts do not hold has no
 blob found; its summary says which fact failed.
 
@@ -26,10 +26,10 @@ builds). Its facts (docs/design.md "JIT engines" v2):
   - allocation sites: every request of executable memory the module makes by a call. V8's code
     space is RWX up to Node 18 and R|W|X-toggled later; from Node 20 V8 also maps its builtins a
     second time, from the module's own file, inside its code range: a zone like any other;
-  - the allowed set A: the functions the module takes the address of and its code-pointer
-    labels, outside the blob (not its exports: unlike PHP's extensions, no module hands
-    libnode's exports to V8, and an export of 4 bytes, `MacroAssembler::DecompressTagged`,
-    could take no entry; docs/cases.md JIT-16).
+  - the allowed set A: the functions the module takes the address of, outside the blob. Not its
+    exports: unlike PHP's extensions, no module hands libnode's exports to V8 (docs/cases.md
+    JIT-16). Not its code-pointer labels: V8's code reaches C++ by calling functions only
+    (JIT-25).
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from pathlib import Path
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.targets import TargetClass
 from bincfi.disasm import Flow
-from bincfi.jit.core import Allowed, ExecRequest, JitError, code_labels, export, taken_functions
+from bincfi.jit.core import Allowed, ExecRequest, JitError, taken_functions
 
 V8_BLOB_CODE = "_ZN2v88internal23DefaultEmbeddedBlobCodeEv"  # v8::internal::DefaultEmbeddedBlobCode()
 V8_BLOB_CODE_SIZE = "_ZN2v88internal27DefaultEmbeddedBlobCodeSizeEv"  # v8::internal::DefaultEmbeddedBlobCodeSize()
@@ -67,24 +67,53 @@ class V8Blob:
         )
 
 
+def _symbol(image, name: str) -> int | None:
+    """The address of one of V8's functions: exported, or named in .symtab only (nodejs.org's
+    builds since Node 24 hide V8's internal symbols and are not stripped; JIT-24)."""
+    for table in (image.dynamic_symbols, image.static_symbols):
+        for s in table:
+            if s.name == name and s.defined:
+                return s.value
+    return None
+
+
 def _accessor(a, name: str, size: int) -> tuple[str, int]:
     """What an exported accessor returns: ("variable", X) for `[endbr64;] mov X(%rip),REG; ret`
     or `[endbr64;] lea X(%rip),R; mov (R),REG; ret`, with REG of `size` bytes; ("address", X)
     for `[endbr64;] lea X(%rip),%rax; ret` (V8 since Node 20 links the blob as a symbol of its
-    own and returns its address; docs/cases.md JIT-7)."""
-    insn = a.dis.at(export(a, name))
+    own and returns its address; docs/cases.md JIT-7), and for `mov $X,%eax; ret` in a
+    fixed-address program; any of them inside a frame (`push %rbp; mov %rsp,%rbp; ...; pop
+    %rbp`, builds that keep frame pointers; JIT-24)."""
+    insn = a.dis.at(_symbol(a.image, name))
     if insn is not None and insn.mnemonic == "endbr64":
         insn = a.dis.next_insn(insn)
     body = []
-    while insn is not None and insn.flow != Flow.RET and len(body) < 2:
+    while insn is not None and insn.flow != Flow.RET and len(body) < 5:
         body.append(insn)
         insn = a.dis.next_insn(insn)
+    if (
+        len(body) > 3
+        and (body[0].mnemonic, body[0].reg_ops) == ("push", ("rbp",))
+        and (body[1].mnemonic, body[1].reg_ops) == ("mov", ("rbp", "rsp"))
+        and (body[-1].mnemonic, body[-1].reg_ops) == ("pop", ("rbp",))
+    ):
+        body = body[2:-1]
     if insn is not None and insn.flow == Flow.RET:
         first, last = body[0] if body else None, body[-1] if body else None
         if len(body) == 1 and first.mnemonic == "mov" and first.mem is not None and first.mem.base == "rip" and first.mem.size == size:
             return "variable", first.rip_ref
         if len(body) == 1 and first.mnemonic == "lea" and first.rip_ref is not None and first.reg_ops[0] == "rax" and size == 8:
             return "address", first.rip_ref
+        if (
+            len(body) == 1
+            and size == 8
+            and not a.image.is_position_independent
+            and first.mnemonic == "mov"
+            and first.mem is None
+            and first.imms
+            and first.reg_ops[0] in ("eax", "rax")
+        ):
+            return "address", first.imms[0]
         if (
             len(body) == 2
             and first.mnemonic == "lea"
@@ -110,7 +139,7 @@ def _variable(a, name: str, size: int) -> int:
 def find_v8_blob(a) -> tuple[V8Blob | None, str | None]:
     """(V8's embedded blob, None); (None, None) for a module without V8's accessors;
     (None, why) when they are there and a fact does not hold."""
-    if export(a, V8_BLOB_CODE) is None or export(a, V8_BLOB_CODE_SIZE) is None:
+    if _symbol(a.image, V8_BLOB_CODE) is None or _symbol(a.image, V8_BLOB_CODE_SIZE) is None:
         return None, None
     try:
         kind, slot = _accessor(a, V8_BLOB_CODE, 8)
@@ -127,9 +156,11 @@ def find_v8_blob(a) -> tuple[V8Blob | None, str | None]:
             s.executable and s.vaddr <= start and end <= s.vaddr + s.filesz for s in a.image.load_segments
         ):
             raise V8BlobError(f"{start:#x}-{end:#x} is not in the module's code")
-        fde = next((f for f in a.eh.frame_entries if f.code_start < end and start < f.end and f.end > f.code_start), None)
+        # V8 15 (Node 27) describes JSEntry and its two variants with FDEs of their own (JIT-24)
+        inside = lambda f: start <= f.code_start and f.end <= end  # noqa: E731
+        fde = next((f for f in a.eh.frame_entries if f.code_start < end and start < f.end and f.end > f.code_start and not inside(f)), None)
         if fde is not None:
-            raise V8BlobError(f"an FDE covers {max(fde.code_start, start):#x}")
+            raise V8BlobError(f"an FDE covers {max(fde.code_start, start):#x} and code outside the blob")
         # all of it decoded: a gap would hide its branches, or a branch into it from outside
         # (a direct target inside one of its instructions makes the disassembler leave a gap)
         gap = next((g for g in a.dis.gaps if g.start < end and start < g.end), None)
@@ -185,7 +216,7 @@ def member(image) -> bool:
         return False
     if any(re.fullmatch(SONAMES, n) for n in image.needed):
         return False
-    return any(s.name == V8_BLOB_CODE and s.defined for s in image.dynamic_symbols)
+    return _symbol(image, V8_BLOB_CODE) is not None
 
 
 def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
@@ -199,5 +230,5 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
         raise JitError(f"the V8 blob branches directly to {blob.exits[0]:#x} outside it ({len(blob.exits)} target(s))")
     outside = lambda ts: tuple(t for t in ts if not blob.start <= t < blob.end)  # noqa: E731
     requesters = tuple(sorted({r.ret for r in requests if r.ret is not None}))
-    return Allowed(requesters, outside(taken_functions(a)), outside(code_labels(a)), ((blob.start, blob.end),))
+    return Allowed(requesters, outside(taken_functions(a)), zones=((blob.start, blob.end),))
 

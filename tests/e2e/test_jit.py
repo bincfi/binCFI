@@ -39,6 +39,12 @@ static __attribute__((noinline)) long helper_mul(long a, long b) { calls++; retu
 static __attribute__((noinline)) long helper_nest(long x, long code) { calls++; return pcre2_jit_match_8((void *)code, x) + 1; }
 static __attribute__((noinline)) long helper_escape(long x) { calls++; longjmp(*escape, (int)x); }
 
+/* 3 bytes, the next function right after them: only a 2-byte jump fits (docs/cases.md JIT-21) */
+long helper_tiny(long x), helper_next(long x);
+__asm__(".text\n.p2align 4\n.hidden helper_tiny, helper_next\n.globl helper_tiny, helper_next\n"
+        ".type helper_tiny, @function\nhelper_tiny:\n.cfi_startproc\nmov %edi, %eax\nret\n.cfi_endproc\n.size helper_tiny, .-helper_tiny\n"
+        ".type helper_next, @function\nhelper_next:\n.cfi_startproc\nlea 100(%rdi), %rax\nret\n.cfi_endproc\n.size helper_next, .-helper_next\n.p2align 4\n");
+
 static unsigned char *movabs(unsigned char *c, int reg, uint64_t v) {
     *c++ = 0x48;
     *c++ = (unsigned char)(0xb8 + reg);
@@ -78,6 +84,11 @@ void *pcre2_jit_compile_8(int kind, long k, long aux) {
         *c++ = 0x50;                                   /* push %rax */
         c = movabs(c, 0, (uint64_t)helper_add);
         *c++ = 0xff; *c++ = 0xe0;                      /* jmp *%rax */
+        break;
+    case 5:                                            /* helper_next(helper_tiny(x)) */
+        c = call_rax(movabs(c, 0, (uint64_t)helper_tiny));
+        *c++ = 0x48; *c++ = 0x89; *c++ = 0xc7;         /* mov %rax, %rdi */
+        c = call_rax(movabs(c, 0, (uint64_t)helper_next));
         break;
     case 4:                                            /* helper_escape(x) longjmps out */
         c = call_rax(movabs(c, 0, (uint64_t)helper_escape));
@@ -209,6 +220,8 @@ int main(int argc, char **argv) {
     zone = code;
     if (!strcmp(mode, "basic")) {
         printf("%ld %ld\n", pcre2_jit_match_8(code, 5), pcre2_jit_match_tail_8(code, 7));
+    } else if (!strcmp(mode, "tiny")) {
+        printf("%ld\n", pcre2_jit_match_8(pcre2_jit_compile_8(5, 0, 0), 7));
     } else if (!strcmp(mode, "nested")) {
         void *outer = pcre2_jit_compile_8(1, 0, (long)code);
         void *outer2 = pcre2_jit_compile_8(1, 0, (long)outer);
@@ -337,16 +350,17 @@ def run(cfi_runtime, prog, *args):
 def test_stand_ins_are_engines(progs):
     from bincfi.analysis.module import analyze
 
-    for soname, engine, entries, sites in (("libpcre2-8.so.0", "pcre2", 5, 2), ("libpython3.12.so.1.0", "cpython-perf", 1, 1)):
+    for soname, engine, entries, sites in (("libpcre2-8.so.0", "pcre2", 7, 2), ("libpython3.12.so.1.0", "cpython-perf", 1, 1)):
         jm, report = jit.identify(analyze(ElfImage.from_path(progs["dir"] / soname)))
         assert jm is not None and jm.engine.name == engine and len(jm.entries) == entries, report
-        assert len(jm.requesters) == sites, report
+        assert len(jm.requesters) == sites and len(jm.islands) == (engine == "pcre2"), report
 
 
 @pytest.mark.parametrize(
     "mode, expected",
     [
         ("basic", b"16 22\n"),  # an indirect call and a tail call into JIT code, its calls to two helpers
+        ("tiny", b"107\n"),  # a helper entered by a 2-byte jump, and the one right after it
         ("nested", b"17 18\n"),  # static -> JIT -> static -> JIT, twice
         ("longjmp", b"longjmp 42, then 16\n"),  # out of a helper, past the JIT frame
         ("signals", b"3450000, signals: 1\n"),  # SIGALRM every 10 us, in JIT code, gates and conversions

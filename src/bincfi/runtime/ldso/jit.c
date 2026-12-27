@@ -51,8 +51,8 @@ static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi) {
 }
 
 /* A JIT engine's module (header h, loaded at base) in a process whose program enables the
-   engine: the pages holding its entries (the record's ent: the 5-byte jumps to the gate
-   stubs over its allowed targets, jit/core.py) become executable, never writable. In every
+   engine: the pages holding its entries (the record's ent: the jumps to the gate stubs over
+   its allowed targets, and their islands, jit/core.py) become executable, never writable. In every
    other process they stay as the copy maps them, not executable, and the entries are inert.
    Called once the whole image is mapped: the record is in the binCFI segment, mapped last,
    and a mapping of the original code made after this would close the pages again

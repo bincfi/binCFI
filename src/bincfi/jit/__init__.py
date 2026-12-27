@@ -61,8 +61,8 @@ def identify(a) -> tuple[JitModule | None, str | None]:
         ep = core.plan_entries(a, allowed)
     except JitError as e:
         return None, f"{engine.name} engine not supported here ({e}); its JIT stays denied"
-    functions, labels, forwarded, unentered = ep.functions, ep.labels, ep.forwarded, ep.unentered
-    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, unentered, ep.native, tuple(allowed.zones))
+    functions, labels, forwarded = ep.functions, ep.labels, ep.forwarded
+    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, ep.native, tuple(allowed.zones), ep.islands)
     n = len(functions) + len(labels)
     sites = f"{len(jm.requesters)} allocation site{'s' if len(jm.requesters) != 1 else ''}"
     line = f"{engine.name} engine: {n} entries on {len(jm.pages)} pages, {sites}"
@@ -72,11 +72,10 @@ def identify(a) -> tuple[JitModule | None, str | None]:
         line += f"; {len(forwarded)} forwarded by their own jump"
     if ep.native:
         line += f"; {len(ep.native)} lone returns run natively"
+    if ep.islands:
+        line += f"; {len(ep.islands)} by a 2-byte jump"
     for lo, hi in jm.zones:
         line += f"; static zone {lo:#x}-{hi:#x} ({hi - lo} bytes, runs natively)"
-    if unentered:
-        t, why = unentered[0]
-        line += f"; {len(unentered)} labels without an entry (JIT code reaching one faults; {t:#x}: {why})"
     return jm, line
 
 
@@ -108,7 +107,7 @@ def patch(image, data: bytes, jm: JitModule | None, symbols: dict[str, int], cod
     `symbols`, the assembled binCFI section's symbols, at `code_base`."""
     if jm is None:
         return data
-    return with_entries(image, data, {t: code_base + symbols[name] for t, name in emit.entry_symbols(jm).items()})
+    return with_entries(image, data, {t: code_base + symbols[name] for t, name in emit.entry_symbols(jm).items()}, dict(jm.islands))
 
 
 def report_json(a) -> dict:

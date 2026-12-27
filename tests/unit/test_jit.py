@@ -152,11 +152,11 @@ def test_listed_module_whose_facts_fail_is_strict(assemble, extra, why):
 @pytest.mark.parametrize(
     "helper, data, why",
     [
-        # a 3-byte function, the next one right after it: the entry would cover it (a lone
-        # `ret` would run natively instead: docs/cases.md JIT-15)
-        ("    xor %eax, %eax\n    ret", "", "its first 5 bytes leave its FDE"),
-        # a data word pointing 2 bytes in
-        (GOOD_HELPER, "    .section .data.rel.ro,\"aw\"\n    .quad helper+2", "a data pointer points into its first 5 bytes"),
+        # a 1-byte function that is no `ret`, the next one right after it: not even a 2-byte
+        # jump fits (a lone `ret` would run natively instead: docs/cases.md JIT-15)
+        ("    hlt", "", "its first 2 bytes leave its FDE"),
+        # a data word pointing 1 byte in
+        (GOOD_HELPER, "    .section .data.rel.ro,\"aw\"\n    .quad helper+1", "a data pointer points into its first 2 bytes"),
     ],
 )
 def test_no_entry_where_its_bytes_are_used(assemble, helper, data, why):
