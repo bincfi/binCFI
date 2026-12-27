@@ -73,7 +73,8 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Loader runtime: opening copies | rt.c `read_elf`, `store_open`, `swap_in`, `abi_refused`, `report_original`, `register_mapped` |
 | JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
 | JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
-| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies`; discover.py |
+| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
+| Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
 | Prewarm's scheduling (processes, memory, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `default_jobs` |
 | Progress display | progress.py `Progress` (`plan`, `begin`, `stage`, `end`; `one` for a command's own rewrite); a rewrite reports through `rewrite(stage=)` |
 | CLI | cli.py `main` and its `cmd_*` functions; jit/cli.py `cmd_jit` |

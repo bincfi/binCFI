@@ -24,17 +24,23 @@ until nothing new turns up:
   of the system's libraries or programs, or one with thousands of entries;
 - built-in manifests whose software is in the set (`deploy.auto_manifests`);
 - with `bincfi prewarm --trace`, what a run of a command loaded and started (`trace`).
+
+What is read in each module is remembered in the store (`Memory`), so the next program scans
+only the modules that are new to it.
 """
 
 from __future__ import annotations
 
 import glob
 import hashlib
+import json
 import os
 import re
 import struct
 import subprocess
 import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
@@ -185,7 +191,7 @@ def strings(image: ElfImage) -> set[str]:
     return out
 
 
-def _expand_runpath(dirs: list[str], origin: str) -> list[str]:
+def _expand_runpath(dirs: Iterable[str], origin: str) -> list[str]:
     out = []
     for d in dirs:
         d = d.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
@@ -266,30 +272,128 @@ def resolve(s: str, dirs: tuple[str, ...], prefixes: list[str]) -> list[str]:
 WORD = re.compile(rb"[a-z][a-z0-9_.+-]{1,40}")  # a program's name, as a string of its own
 
 
-def siblings(image: ElfImage, here: str) -> list[tuple[str, str]]:
+def words(image: ElfImage) -> set[str]:
+    """The strings of a program that could be the bare name of another program."""
+    out = set()
+    for s in image.sections:
+        if s.allocated and not s.executable and s.type == "SHT_PROGBITS" and not SKIP_SECTIONS.match(s.name):
+            out.update(p.decode() for p in image.data[s.offset : s.offset + s.size].split(b"\0") if WORD.fullmatch(p))
+    return out
+
+
+# -- what a module's contents say, remembered between runs (docs/cases.md DEP-10) -------------
+
+
+@dataclass(frozen=True)
+class Facts:
+    """What discovery reads in a module. It depends on the file's contents only: what the
+    names resolve to is looked up on disk in every run, so a plugin installed later is found."""
+
+    strings: tuple[str, ...] = ()  # those that may name a module (`strings`)
+    words: tuple[str, ...] = ()  # of a program: those that may name another (`words`)
+    runpath: tuple[str, ...] = ()
+    program: bool = False  # it has an interpreter: a program, not a library
+    soname: str | None = None
+    build_id: str | None = None
+
+    @classmethod
+    def read(cls, path: str) -> Facts:
+        try:
+            image = ElfImage.from_path(path)
+            program = image.interp is not None
+            return cls(
+                strings=tuple(sorted(strings(image))),
+                words=tuple(sorted(words(image))) if program else (),
+                runpath=tuple(image.runpath),
+                program=program,
+                soname=image.soname,
+                build_id=image.build_id,
+            )
+        except Exception:  # not a module we can read: nothing found in it
+            return cls()
+
+
+class Memory:
+    """The facts of every module scanned so far, in one file of the store: reading them takes
+    most of discovery's time, and one program's set is mostly the next one's (`ls` and `as`
+    share 765 of 783 modules).
+
+    An entry is good for the file it was read from: same path, inode, size, modification and
+    change time (an upgrade is a new inode; package managers set the modification time, never
+    the change time). The file is a cache: one that is missing, damaged or of another version is
+    ignored and made again. `path` None: remember within this process only."""
+
+    VERSION = 1  # of the facts and the way they are read (`strings`, `words`): bump when either changes
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.scanned = 0  # modules read in this process
+        self._entries: dict[str, list] = self._load()
+        self._new = False
+
+    def _load(self) -> dict[str, list]:
+        try:
+            data = json.loads(self.path.read_text()) if self.path is not None else {}
+            return data["modules"] if data and data["version"] == self.VERSION else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+
+    @staticmethod
+    def _identity(real: str) -> list[int]:
+        st = os.stat(real)
+        return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+    def facts(self, real: str) -> Facts:
+        """The facts of the module at the real path `real`."""
+        try:
+            identity = self._identity(real)
+        except OSError:
+            return Facts()
+        try:
+            known, strs, wrds, runpath, *rest = self._entries[real]
+            if known == identity:
+                return Facts(tuple(strs), tuple(wrds), tuple(runpath), *rest)
+        except (KeyError, ValueError, TypeError):  # unknown, or not an entry
+            pass
+        f = Facts.read(real)
+        self.scanned += 1
+        self._entries[real] = [identity, f.strings, f.words, f.runpath, f.program, f.soname, f.build_id]
+        self._new = True
+        return f
+
+    def save(self) -> None:
+        """Write what is new, with what other runs have written meanwhile, without entries of
+        files that are gone. A store that cannot be written only costs the next run its time."""
+        if self.path is None or not self._new:
+            return
+        from bincfi.store import atomic
+
+        merged = {k: v for k, v in {**self._load(), **self._entries}.items() if os.path.exists(k)}
+        text = json.dumps({"version": self.VERSION, "modules": merged}, separators=(",", ":"))
+        try:
+            atomic(self.path, lambda tmp: Path(tmp).write_text(text), mode=0o644)
+            self._new = False
+        except OSError:
+            pass
+
+
+def siblings(names: Iterable[str], here: str) -> list[tuple[str, str]]:
     """Programs in the program's own directory that its strings name by a bare word ("dumpcap"
     in tshark, which runs it from there; "git-upload-pack" in git): (path, word). Taken for
     the programs prewarm is given only, since every program's strings name a few others by
     chance, and following them on would take most of /usr/bin."""
-    out = []
-    for s in image.sections:
-        if s.allocated and not s.executable and s.type == "SHT_PROGBITS" and not SKIP_SECTIONS.match(s.name):
-            for piece in image.data[s.offset : s.offset + s.size].split(b"\0"):
-                if WORD.fullmatch(piece):
-                    p = os.path.join(here, piece.decode())
-                    if os.path.isfile(p) and loadable(p):
-                        out.append((p, piece.decode()))
-    return sorted(set(out))
+    paths = [(os.path.join(here, word), word) for word in names]
+    return sorted((p, word) for p, word in paths if os.path.isfile(p) and loadable(p))
 
 
-@lru_cache(maxsize=None)
-def _module_candidates(real: str, shown: str, named: bool = False) -> tuple[tuple[str, str], ...]:
-    try:
-        image = ElfImage.from_path(real)
-    except Exception:  # not a module we can read: nothing found in it
-        return ()
+def module_candidates(path: str | os.PathLike, named: bool = False, memory: Memory | None = None) -> list[tuple[Path, str]]:
+    """What one module may load or start, by its strings (and, for a program prewarm was
+    given, `named`, its private library directories and the programs next to it it names:
+    `siblings`): (path, why), without the module itself."""
+    real, shown = os.path.realpath(path), os.path.basename(path)
+    facts = (memory or Memory()).facts(real)
     here = os.path.dirname(real)
-    private = [d for d in _expand_runpath(image.runpath, here) if os.path.isdir(d)]
+    private = [d for d in _expand_runpath(facts.runpath, here) if os.path.isdir(d)]
     dirs = _unique([*private, here, *library_dirs()])
     prefixes = _prefixes(here)
     out: dict[str, tuple[str, str]] = {}
@@ -298,25 +402,16 @@ def _module_candidates(real: str, shown: str, named: bool = False) -> tuple[tupl
         for p in paths:
             out.setdefault(os.path.realpath(p), (p, why))
 
-    for s in sorted(strings(image)):
+    for s in facts.strings:
         add(resolve(s, dirs, prefixes), f'"{s}" in {shown}')
     if named:  # a program's private library directory holds its plugins; a library's (libLLVM's
         # $ORIGIN/../lib, holding libclang-cpp) is only where it finds the libraries it names
         for d in private:
             add(plugin_dir(d), f"RUNPATH {d} of {shown}")
-    if named and image.interp is not None:
-        for p, word in siblings(image, here):
+        for p, word in siblings(facts.words, here):
             add([p], f'"{word}" in {shown}, next to it')
     out.pop(real, None)
-    return tuple(out.values())
-
-
-def module_candidates(path: str | os.PathLike, named: bool = False) -> list[tuple[Path, str]]:
-    """What one module may load or start, by its strings (and, for a program prewarm was
-    given, `named`, its private library directories and the programs next to it it names:
-    `siblings`): (path, why), without the module itself."""
-    path = os.fspath(path)
-    return [(Path(p), why) for p, why in _module_candidates(os.path.realpath(path), os.path.basename(path), named)]
+    return [(Path(p), why) for p, why in out.values()]
 
 
 # -- tracing a run (bincfi prewarm --trace) --------------------------------------------------

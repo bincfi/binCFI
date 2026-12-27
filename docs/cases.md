@@ -2476,6 +2476,26 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   file; jobs under low memory. The scan gives the same strings on the 781 modules of `as`'s set.
 - **Commit:** (this change).
 
+### DEP-10 Every prewarm scanned every module again
+- **Where:** `bincfi rewrite /usr/bin/as --prewarm` right after the same for `ls`: 765 of its 783
+  modules were in the store and not rewritten, but all 783 were scanned again (about 15 s).
+- **Symptom:** none but time: the store keeps rewritten copies, and what discovery reads in a
+  module (its strings, RUNPATH, soname, build-id) was thrown away after each run.
+- **Fix:** `discover.Memory` keeps these facts in `<store>/discovery.json`, by path; an entry
+  holds while the file's inode, size, modification time and change time are the same. What the
+  names resolve to is not kept: it depends on the disk, not on the module.
+- **Why:** the facts depend on the file's contents only. The change time is part of the key
+  because package managers set the modification time; an upgrade makes a new inode anyway. The
+  file is a cache: missing, damaged or of another version, it is made again, and a run stopped
+  half-way keeps what it has read.
+- **Measured** (discovery and the check of the store, 2026-12-27): ls 4 s, ls again 1 s, as 7 s
+  (libLLVM is new to it), as again 1 s, man 1 s (815 modules), git 2 s (813).
+- **Test:** `test_discover.py`: a second run scans nothing, a second program only what is new; a
+  plugin added or removed since is seen; an upgraded file with its old modification time is read
+  again; damaged files; two runs at once; the set is the same as without the memory; a dry run
+  makes no store.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

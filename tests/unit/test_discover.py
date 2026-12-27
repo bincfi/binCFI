@@ -4,6 +4,7 @@ dlopen or start with exec, beyond its dependency list and the manifests."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from bincfi import deploy, discover
+from bincfi import deploy, discover, store
 from bincfi.cli import main
 from tests.system import system_lib
 
@@ -114,6 +115,87 @@ def test_siblings_of_a_named_program(tmp_path):
     named = {os.path.realpath(p) for p, _ in discover.module_candidates(main_prog, named=True)}
     assert os.path.realpath(d / "companion") in named
     assert os.path.realpath(d / "companion") not in {os.path.realpath(p) for p, _ in discover.module_candidates(main_prog)}
+
+
+def _scans(monkeypatch) -> list[str]:
+    """The modules whose contents discovery reads from now on."""
+    read = discover.Facts.read.__func__
+    seen: list[str] = []
+    monkeypatch.setattr(
+        discover.Facts, "read", classmethod(lambda cls, path: (seen.append(os.path.basename(path)), read(cls, path))[1])
+    )
+    return seen
+
+
+def test_what_was_read_is_remembered(tree, tmp_path, monkeypatch):
+    """A module is scanned once, whatever program brings it in later (docs/cases.md DEP-10);
+    the set is the same with the memory as without it."""
+    where = tmp_path / "store" / "discovery.json"
+    seen = _scans(monkeypatch)
+
+    def discovered(*tops: str) -> dict[str, str]:
+        found: dict[str, str] = {}
+        memory = discover.Memory(where)
+        deploy.prewarm_modules([tree[t] for t in tops], discover=True, found=found, memory=memory)
+        memory.save()
+        return found
+
+    first = discovered("main")
+    assert {"libmain.so", "plug1.so", "libdeep.so"} <= set(seen) and len(seen) == len(set(seen))
+    seen.clear()
+    assert discovered("main") == first and seen == []
+    # A second program: only what is new to it.
+    tree["other"] = _lib(tree["main"].parent / "libother.so", str(tree["plugin"].parent))
+    second = discovered("other")
+    assert seen == ["libother.so"] and os.path.realpath(tree["deep"]) in second
+    # Names are looked up again: a plugin installed since is found, one removed is not.
+    seen.clear()
+    new = _lib(tree["plugin"].parent / "plug2.so")
+    tree["nobid"].unlink()
+    third = discovered("main")
+    assert seen == ["plug2.so"] and os.path.realpath(new) in third and os.path.realpath(tree["nobid"]) not in third
+    assert os.path.realpath(tree["nobid"]) not in json.loads(where.read_text())["modules"]
+    # An upgraded file is read again, even with its old modification time (dpkg sets it).
+    seen.clear()
+    old = tree["plugin"].stat()
+    _lib(tmp_path / "upgrade.so", "libbyname.so")
+    os.utime(tmp_path / "upgrade.so", ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(tmp_path / "upgrade.so", tree["plugin"])
+    assert os.path.realpath(tree["deep"]) not in discovered("main") and seen == ["plug1.so"]
+
+
+@pytest.mark.parametrize("damage", ["", "{", "[]", '{"version": 0, "modules": {}}', '{"version": 1, "modules": {"X": [1, 2]}}'])
+def test_a_damaged_memory_is_made_again(tree, tmp_path, damage):
+    real = os.path.realpath(tree["main"])
+    where = tmp_path / "discovery.json"
+    where.write_text(damage.replace("X", real))
+    memory = discover.Memory(where)
+    assert "libbyname.so" in memory.facts(real).strings
+    memory.save()
+    again = discover.Memory(where)
+    assert again.facts(real) == memory.facts(real) and again.scanned == 0
+
+
+def test_two_runs_at_once_keep_both_memories(tree, tmp_path):
+    where = tmp_path / "discovery.json"
+    one, two = discover.Memory(where), discover.Memory(where)
+    one.facts(os.path.realpath(tree["main"]))
+    two.facts(os.path.realpath(tree["deep"]))
+    one.save()
+    two.save()
+    assert len(json.loads(where.read_text())["modules"]) == 2
+
+
+def test_prewarm_remembers_in_the_store(tree, cfi_runtime, tmp_path, monkeypatch):
+    """The command keeps the memory in the store; a dry run makes no store."""
+    root = tmp_path / "store"
+    system = [a for d in ("/usr/*", "/lib/*", "/lib64/*", "/bin/*") for a in ("--exclude", d)]  # the tree only
+    argv = ["prewarm", str(tree["main"]), "--store", str(root), "--no-default-manifest", *system, "-n"]
+    assert main(argv) == 0 and not root.exists()
+    root.mkdir()
+    assert main(argv) == 0 and store.discovery_path(root).is_file()
+    seen = _scans(monkeypatch)
+    assert main(argv) == 0 and seen == []
 
 
 def test_trace(tmp_path):

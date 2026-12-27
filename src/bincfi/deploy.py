@@ -19,6 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from bincfi import abi, store
+from bincfi import discover as discover_mod
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.progress import SILENT, TICK, WEIGHT_BASE, Progress
 
@@ -506,6 +507,7 @@ def prewarm_modules(
     extra: Iterable[tuple[Path, str]] = (),
     skip: Iterable[str] = (),
     display: Progress = SILENT,
+    memory: discover_mod.Memory | None = None,
 ) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
@@ -517,7 +519,8 @@ def prewarm_modules(
     (path, why) to add the same way (`bincfi prewarm --trace`). `found` is filled with
     realpath (or `?name`) -> why, for each module only discovery brought in (docs/cases.md
     DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
-    is left out, and so is what only it would bring in.
+    is left out, and so is what only it would bring in. `memory`: what discovery read in
+    modules before (discover.Memory).
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
@@ -556,9 +559,9 @@ def prewarm_modules(
     pending = [p for p in (Path(x) for x, _ in extra) if p.exists()]
     for path, why in extra:
         add(Path(path), why)
+    memory = memory or discover_mod.Memory()
     if discover:
-        from bincfi import discover as disc
-
+        disc = discover_mod
         pending += [p for _, p in out.values() if p is not None]
         scanned: set[str] = set()
         applied: set[str] = set()
@@ -570,7 +573,7 @@ def prewarm_modules(
                     continue
                 scanned.add(real)
                 display.finding("Finding libraries", f"{len(out)} found", f"scanning {os.path.basename(real)}")
-                for cand, why in disc.module_candidates(path, named=real in named):
+                for cand, why in disc.module_candidates(path, real in named, memory):
                     pending += add(cand, why)
             if len(out) >= disc.MAX_MODULES:
                 why_of["?"] = f"discovery stopped at {disc.MAX_MODULES} modules"
@@ -582,13 +585,7 @@ def prewarm_modules(
                     for p in read_manifest(m):
                         pending += add(p, f"manifest {m} ({hit} is loaded)")
     if any(path is None for _, path in out.values()):
-        sonames = set()
-        for _, path in out.values():
-            if path is not None:
-                try:
-                    sonames.add(ElfImage.from_path(path).soname)
-                except Exception:  # not an ELF module of ours: reported later, per module
-                    pass
+        sonames = {memory.facts(os.path.realpath(path)).soname for _, path in out.values() if path is not None}
         out = {k: v for k, v in out.items() if v[1] is not None or v[0] not in sonames}
     if found is not None:
         found.update((k, w) for k, w in why_of.items() if k in out or k == "?")
@@ -842,10 +839,15 @@ def prewarm(
     pending: dict[str, list[PrewarmEntry]] = {}
     excluded = {os.path.realpath(p) for p in exclude}
     found: dict[str, str] = {}
-    with display.ticking():
-        modules = prewarm_modules(
-            programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display
-        )
+    memory = discover_mod.Memory(store.discovery_path(root) if discover else None)
+    try:
+        with display.ticking():
+            modules = prewarm_modules(
+                programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display, memory=memory
+            )
+    finally:  # stopped half-way too: what was read stays read
+        if root.is_dir() or not dry_run:
+            memory.save()
     for n, (name, path) in enumerate(modules):
         display.finding("Checking the store", f"{n} of {len(modules)}", name)
         real = os.path.realpath(path) if path is not None else f"?{name}"
@@ -856,14 +858,15 @@ def prewarm(
             entries.append(PrewarmEntry(name, None, "not found", found=why))
             continue
         try:
-            bid = ElfImage.from_path(path).build_id
+            bid = memory.facts(real).build_id if discover else None  # else, or if it has none: say why
+            bid = bid or ElfImage.from_path(path).build_id
         except Exception as exc:
             entries.append(PrewarmEntry(name, path, "failed", error=str(exc), found=why))
             continue
         if not bid:
             entries.append(PrewarmEntry(name, path, "no build-id", found=why))
             continue
-        hit = None if force else store.lookup(root, path)
+        hit = None if force else store.lookup_id(root, bid)
         old = store.outdated(hit, refresh) if hit is not None else ""
         if hit is not None and not old:
             entries.append(PrewarmEntry(name, path, "cached", hit, found=why))
