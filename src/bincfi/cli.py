@@ -53,6 +53,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         interp = deploy.interpreter_for(image, args.loader)
         manifest = _manifest(args) if args.prewarm else []
         display = Progress(quiet=args.quiet)
+        if not args.quiet and (notice := deploy.large_notice(Path(args.elf), once=False)):
+            display.print(notice)
         with display.one(args.elf) as stage:
             result = rewrite(
                 args.elf,
@@ -93,7 +95,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         try:
             entries = deploy.prewarm(
                 [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
-                discover=not args.no_discover, children=args.children, left_out=left_out, display=display, loader=args.loader,
+                discover=not args.no_discover, skip=args.exclude or (), children=args.children, left_out=left_out,
+                display=display, loader=args.loader,
             )
         finally:
             display.close()
@@ -182,7 +185,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_store(args: argparse.Namespace) -> int:
-    from bincfi import store
+    from bincfi import deploy, store
     from bincfi.elf import UnsupportedBinary
     from bincfi.rewrite.assemble import AssemblyError
     from bincfi.rewrite.emit import RewriteError
@@ -197,7 +200,10 @@ def cmd_store(args: argparse.Namespace) -> int:
                 if hit and not old:
                     path = hit
                 else:
-                    with Progress().one(f) as stage:
+                    display = Progress()
+                    if notice := deploy.large_notice(f):
+                        display.print(notice)
+                    with display.one(f) as stage:
                         path = store.put(root, f, loader=args.loader, stage=stage)
                 print(f"{f}: {'already in the store' if hit and not old else 'rewritten'}: {path}" + (f" (was: {old})" if old else ""))
             else:  # path
@@ -372,6 +378,8 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
             return
         where = e.path or e.name
         detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error and not e.found else "")
+        if e.status == "to rewrite" and (cost := deploy.rewrite_cost(e.path)):
+            detail = f"  ({cost})"
         why = f"  [{e.found}]" if e.found else ""
         old = f"  [was: {e.outdated}]" if e.outdated else ""
         display.print(f"  {e.status:<11s} {where}{detail}{why}{old}", file=sys.stdout)
@@ -457,6 +465,7 @@ def _add_manifest_options(p: argparse.ArgumentParser) -> None:
         " load (library names, name patterns, paths and plugin directories in their strings, private"
         " library directories, built-in manifests of the software they load)",
     )
+    p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
     p.add_argument(
         "--children",
         action="store_true",
@@ -577,7 +586,6 @@ def build_parser() -> argparse.ArgumentParser:
         " load (an LD_AUDIT library; put -- before the command if it has options)",
     )
     p.add_argument("-n", "--dry-run", action="store_true", help="list what would be rewritten, and why; rewrite nothing")
-    p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
     p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
     p.add_argument(
         "--refresh",

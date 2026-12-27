@@ -366,12 +366,18 @@ NSSWITCH = Path("/etc/nsswitch.conf")
 BUILTIN_NSS = frozenset({"files", "dns"})
 # Estimated peak memory of one rewrite (python3.12, 776k instructions: 0.8 GB).
 REWRITE_MEMORY = 1536 << 20
-# Peak memory of a rewrite, by module (rewrite_memory): measured 2026-12-25, bytes of code ->
-# peak RSS: gconv's UTF-16.so 8 KB -> 36 MB, libstdc++ 1.3 MB -> 0.41 GB, libc 1.5 MB ->
-# 0.48 GB, python3.12 2.9 MB -> 0.91 GB, libcrypto 3.3 MB -> 0.96 GB, gdb 5.7 MB -> 1.7 GB,
-# libLLVM 115 MB -> 14.3 GB; libicudata (no code, a 30 MB file) -> 0.18 GB.
+# Peak memory of a rewrite, by module (rewrite_memory): measured 2026-12-25 and 27, bytes in
+# executable sections -> peak RSS: gconv's UTF-16.so 8 KB -> 36 MB, libstdc++ 1.3 MB -> 0.41 GB,
+# libc 1.6 MB -> 0.48 GB, python3.12 3.0 MB -> 0.91 GB, libcrypto 3.4 MB -> 0.96 GB, gdb 5.8 MB
+# -> 1.7 GB, libjvm 15 MB -> 4.5 GB, node 18 24 MB -> 7.1 GB, node 24 44 MB -> 12.4 GB; libicudata
+# (no code, a 31 MB file) -> 0.18 GB. libLLVM, 57 MB -> 14.6 GB, had the machine's 16 GB and swapped.
 REWRITE_BASE = 48 << 20
-REWRITE_PER_CODE_BYTE = 320
+REWRITE_PER_FILE_BYTE = 5
+REWRITE_PER_CODE_BYTE = 300
+# From this much code on, a rewrite is announced (rewrite_cost); from the second, it takes
+# several minutes (libjvm 2, node 20 with 28 MB 4, libLLVM 8 to 13).
+LARGE_CODE = 10_000_000
+VERY_LARGE_CODE = 20_000_000
 # The share of the memory available at the start that rewrites may use together.
 REWRITE_BUDGET = 0.85
 STAGE_EVERY = 0.25  # seconds between two reports of a rewrite within one stage
@@ -613,22 +619,22 @@ def _put(root: Path, path: Path, options: dict) -> tuple[Path | None, float, str
 
 
 def code_size(path: Path) -> int:
-    """Bytes in the module's executable segments: what its rewrite's time and memory grow with."""
+    """Bytes of code the rewriter reads: what its time and memory grow with. Not the executable
+    segment, which may hold the read-only data too (lld: libLLVM, 57 MB of code in 118 MB)."""
     st = os.stat(path)
     return _code_size(str(path), st.st_mtime_ns, st.st_size)
 
 
 @lru_cache(maxsize=None)
 def _code_size(path: str, mtime: int, size: int) -> int:
-    return sum(seg.filesz for seg in ElfImage.from_path(path).load_segments if seg.executable)
+    return sum(r.size for r in ElfImage.from_path(path).code_ranges)
 
 
 def rewrite_memory(path: Path) -> int:
-    """Estimated peak memory of rewriting `path`: a base, the file, and a share per byte of
-    code (the measurements at REWRITE_BASE; an overestimate for the largest modules, which
-    are rewritten alone anyway)."""
+    """Estimated peak memory of rewriting `path`: a base, a share per byte of the file and one
+    per byte of code (the measurements at REWRITE_BASE, with a margin of 5 to 15%)."""
     try:
-        return REWRITE_BASE + path.stat().st_size + REWRITE_PER_CODE_BYTE * code_size(path)
+        return REWRITE_BASE + REWRITE_PER_FILE_BYTE * path.stat().st_size + REWRITE_PER_CODE_BYTE * code_size(path)
     except Exception:
         return REWRITE_MEMORY
 
@@ -639,6 +645,33 @@ def rewrite_weight(path: Path) -> int:
         return WEIGHT_BASE + code_size(path)
     except Exception:
         return WEIGHT_BASE
+
+
+def rewrite_cost(path: Path) -> str:
+    """What rewriting a large module takes, or "" for one that is done in a minute or so."""
+    try:
+        size = code_size(path)
+    except Exception:
+        return ""
+    if size < LARGE_CODE:
+        return ""
+    minutes = "several minutes" if size >= VERY_LARGE_CODE else "a minute or two"
+    return f"about {round(rewrite_memory(path) / 1e9)} GB of memory and {minutes}"
+
+
+def large_notice(path: Path, name: str = "", found: str = "", once: bool = True) -> str:
+    """Said before a large module is rewritten, or "" (DEP-12). `found`: why discovery took it;
+    only such a module can be left out, the others are what the program itself needs. `once`:
+    the copy goes to the store."""
+    if not (cost := rewrite_cost(path)):
+        return ""
+    name = name or path.name
+    kind = "program" if discover_mod.is_program(str(path)) else "library"
+    why = f" ({found.split(' (')[0]})" if found else ""
+    text = f"Large {kind}: {name}{why} takes {cost}{', once' if once else ''}."
+    if found:
+        text += f" To leave it out: --exclude '*/{name.split('.so')[0]}*' (programs that load it then fail)"
+    return text
 
 
 def available_memory() -> int:
@@ -743,29 +776,36 @@ def _put_parallel(
 ) -> None:
     """Rewrite each group's module in a forked process of its own, at most `jobs` at once and
     within a memory budget: a module starts when its estimated peak (rewrite_memory) fits
-    beside those running, largest first; one that fits nowhere runs alone. The budget is
-    REWRITE_BUDGET of the memory available, read again before each start, since other programs'
-    use changes during a run (`budget`: a fixed one). A process killed (the OOM killer) fails
-    its module only. Ctrl+C stops them all and raises PrewarmStopped."""
+    beside those running, largest first. One larger than the whole budget runs alone, after all
+    the others: they are in the store within a minute or so, and stopping then loses only the
+    large one (DEP-12). The budget is REWRITE_BUDGET of the memory available, read again before
+    each start, since other programs' use changes during a run (`budget`: a fixed one). A
+    process killed (the OOM killer) fails its module only. Ctrl+C stops them all and raises
+    PrewarmStopped."""
     import multiprocessing
     from multiprocessing.connection import wait
 
     ctx = multiprocessing.get_context("fork")
-    queue = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
-    display.plan([(rewrite_weight(g[0].path), False) for _, g in queue])
+    whole = budget if budget is not None else available_memory() * REWRITE_BUDGET
+    sized = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
+    queue = [(estimate, False, g) for estimate, g in sized if estimate <= whole]
+    queue += [(estimate, True, g) for estimate, g in reversed(sized) if estimate > whole]
+    display.plan([(rewrite_weight(g[0].path), alone) for _, alone, g in queue])
     running: dict[int, _Running] = {}  # by the process's sentinel
     done = 0
 
-    def fits(estimate: int) -> bool:
-        if not running:
-            return True
+    def fits(estimate: int, alone: bool) -> bool:
+        if not running or alone:
+            return not running
         if budget is not None:
             return sum(r.estimate for r in running.values()) + estimate <= budget
         to_come = sum(max(0, r.estimate - resident(r.process.pid)) for r in running.values())
         return to_come + estimate <= available_memory() * REWRITE_BUDGET
 
-    def start(estimate: int, group: list[PrewarmEntry]) -> None:
+    def start(estimate: int, alone: bool, group: list[PrewarmEntry]) -> None:
         path = group[0].path
+        if not display.quiet and (notice := large_notice(path, group[0].name, group[0].found)):
+            display.print(notice)
         reader, writer = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_put_child, args=(writer, root, path, options, os.getpid()), daemon=True)
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)  # until the child handles them
@@ -775,13 +815,13 @@ def _put_parallel(
         finally:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         writer.close()
-        display.begin(proc.sentinel, path.name, rewrite_weight(path))
+        display.begin(proc.sentinel, path.name, rewrite_weight(path), alone)
 
     try:
         while queue or running:
             i = 0
             while len(running) < jobs and i < len(queue):
-                if fits(queue[i][0]):
+                if fits(*queue[i][:2]):
                     start(*queue.pop(i))
                 else:
                     i += 1
@@ -842,8 +882,9 @@ def prewarm(
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
     not have yet (all of them with `force`), `jobs` at a time in separate processes, largest
-    first, as memory allows (`_put_parallel`). Modules with the same build-id are rewritten once. `exclude`: files to leave out
-    (a program `bincfi rewrite` has just written a copy of). `discover`, `extra`, `skip`, `children` and `left_out`: as in
+    first, as memory allows, and those too large for it last (`_put_parallel`). Modules with the
+    same build-id are rewritten once. `exclude`: files to leave out (a program `bincfi rewrite`
+    has just written a copy of). `discover`, `extra`, `skip`, `children` and `left_out`: as in
     `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
     rewrite nothing (status "to rewrite"). `progress` is called with each entry when it is
     settled; `display` shows what is being done (progress.py). `rewrite_options` go to

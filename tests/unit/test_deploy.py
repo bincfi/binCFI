@@ -402,12 +402,94 @@ def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
 
 
 def test_rewrite_memory():
-    """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE)."""
+    """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE), and
+    not far above. Measured on Ubuntu 24.04; another version of a library is about as large."""
     from bincfi import deploy
 
-    libc = deploy.rewrite_memory(system_lib("libc.so.6"))
-    assert 0.48e9 < libc < 1.2e9, libc
+    libs = Path("/usr/lib/x86_64-linux-gnu")
+    measured = {libs / "libc.so.6": 0.48e9, libs / "libstdc++.so.6": 0.41e9, libs / "libcrypto.so.3": 0.96e9,
+                libs / "libicudata.so.74": 0.18e9, Path("/usr/bin/python3.12"): 0.91e9, Path("/usr/bin/gdb"): 1.7e9}
+    got = {p.name: deploy.rewrite_memory(p) / peak for p, peak in measured.items() if p.exists()}
+    assert "libc.so.6" in got and all(1.02 < r < 1.5 for r in got.values()), got
     assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
+
+
+def test_code_size_leaves_out_read_only_data(tmp_path):
+    """DEP-12: lld may put .rodata into the executable segment (libLLVM: 57 MB of code in 118 MB)."""
+    from bincfi import deploy
+
+    (tmp_path / "a.s").write_text(".text\n.globl f\nf: ret\n.section .rodata\n.zero 200000\n")
+    (tmp_path / "l.ld").write_text(
+        "PHDRS { all PT_LOAD FLAGS(5); dyn PT_LOAD FLAGS(6); dynamic PT_DYNAMIC; }\n"
+        "SECTIONS { . = SIZEOF_HEADERS; .rodata : { *(.rodata) } :all .text : { *(.text) } :all\n"
+        ".dynamic : { *(.dynamic) } :dyn :dynamic }\n"
+    )
+    lib = tmp_path / "lib.so"
+    subprocess.run(["as", "-o", tmp_path / "a.o", tmp_path / "a.s"], check=True)
+    subprocess.run(["ld", "-shared", "-T", tmp_path / "l.ld", "-o", lib, tmp_path / "a.o"], check=True)
+    assert max(s.filesz for s in ElfImage.from_path(lib).load_segments if s.executable) > 200000
+    assert deploy.code_size(lib) < 100
+
+
+def _large(monkeypatch, tmp_path, sizes: dict[str, int]):
+    """Stand-ins of `sizes` bytes of code; their rewrites take 0.3 s and record when they ran."""
+    from bincfi import deploy
+
+    def fake_put(root, path, options):
+        t0 = time.monotonic()
+        time.sleep(0.3)
+        return path, 0.0, f"{t0} {time.monotonic()}"
+
+    monkeypatch.setattr(deploy, "code_size", lambda p: sizes[Path(p).name])
+    monkeypatch.setattr(deploy, "rewrite_memory", lambda p: 300 * sizes[Path(p).name])
+    monkeypatch.setattr(deploy, "_put", fake_put)
+    return deploy
+
+
+def test_large_modules_run_last_and_are_announced(monkeypatch, tmp_path):
+    """DEP-12: a module larger than the whole memory budget runs alone after all the others, the
+    largest at the very end; a notice says what it takes, before it starts."""
+    import io
+
+    from bincfi.progress import Progress
+
+    sizes = {"libLLVM.so.18.1": 57_000_000, "libbig.so": 30_000_000, "libmid.so": 11_000_000, "a.so": 1000, "b.so": 1000}
+    deploy = _large(monkeypatch, tmp_path, sizes)
+    found = {"libLLVM.so.18.1": 'needed by LLVMgold-18.so ("/lib/bfd-plugins" in libbfd.so)'}
+    work = [[deploy.PrewarmEntry(n, tmp_path / n, "rewritten", found=found.get(n, ""))] for n in sizes]
+    out, spans = io.StringIO(), {}
+
+    def finish(group, result):
+        spans[group[0].name] = tuple(map(float, result[2].split()))
+
+    deploy._put_parallel(tmp_path, work, {}, 8, finish, budget=int(4e9), display=Progress(stream=out))
+    assert list(spans)[-2:] == ["libbig.so", "libLLVM.so.18.1"], spans
+    others = max(end for n, (_, end) in spans.items() if n not in ("libbig.so", "libLLVM.so.18.1"))
+    assert others <= spans["libbig.so"][0] and spans["libbig.so"][1] <= spans["libLLVM.so.18.1"][0], spans
+    assert max(spans[n][0] for n in ("libmid.so", "a.so", "b.so")) < others, spans  # those side by side
+    assert out.getvalue().splitlines() == [
+        "Large library: libmid.so takes about 3 GB of memory and a minute or two, once.",
+        "Large library: libbig.so takes about 9 GB of memory and several minutes, once.",
+        "Large library: libLLVM.so.18.1 (needed by LLVMgold-18.so) takes about 17 GB of memory and several minutes,"
+        " once. To leave it out: --exclude '*/libLLVM*' (programs that load it then fail)",
+    ]
+    # With room for all of it nothing waits: the largest starts first, beside the others.
+    out, spans = io.StringIO(), {}
+    deploy._put_parallel(tmp_path, work, {}, 8, finish, budget=int(1e11), display=Progress(quiet=True, stream=out))
+    assert min(spans, key=lambda n: spans[n][0]) == "libLLVM.so.18.1" and out.getvalue() == ""
+    assert max(a for a, _ in spans.values()) < min(b for _, b in spans.values()), spans
+
+
+def test_rewrite_exclude(prog_with_lib, cfi_runtime, tmp_path):
+    """`bincfi rewrite --prewarm` takes --exclude, as `prewarm` does (DEP-12)."""
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    cmd = ["rewrite", str(prog_with_lib["uses_lib"]), "-o", str(tmp_path / "copy"), "--prewarm", "--no-discover",
+           "--no-default-manifest", "--store", str(root)]
+    assert main([*cmd, "--exclude", "*/lib.so"]) == 0
+    assert store.lookup(root, prog_with_lib["lib"]) is None
+    assert main(cmd) == 0
+    assert store.lookup(root, prog_with_lib["lib"]) is not None
 
 
 def test_put_parallel_memory_budget(monkeypatch, tmp_path):

@@ -2525,6 +2525,30 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   apart (an interpreter without a soname, libc).
 - **Commit:** (this change).
 
+### DEP-12 libLLVM held up everything else, unannounced, at a wrong estimate
+- **Where:** `as`, `nm`, `ar` or `objdump` with LLVM installed: BFD's plugin directory has LLVMgold,
+  which needs libLLVM. Largest first, it ran before the other 283 modules of `as`'s set.
+- **Symptom:** for 8 to 13 minutes nothing else came into the store, and stopping the run lost
+  those minutes and left `as` with no libraries. Nothing said beforehand what it would take.
+- **Shape:** lld put libLLVM's read-only data into its executable segment: 57 MB of code in 118 MB
+  (node 18: 24 MB in 80 MB). `code_size` counted the segment, so `rewrite_memory` gave 38 GB, and
+  the bar's weight was twice too large. libicudata (no code, a 31 MB file) was estimated at
+  0.08 GB and takes 0.18 GB.
+- **Fix:**
+  - A module larger than the whole memory budget runs alone after all the others, the largest last.
+  - `large_notice`: before a module with more than 10 MB of code starts, a line gives its name, why
+    it was taken, its memory and time, and, if discovery brought it in, the `--exclude` that leaves
+    it out and what that breaks. A dry run gives the cost too. `rewrite --prewarm` takes `--exclude`.
+  - `code_size` adds up the executable sections, which are what the rewriter decodes;
+    `rewrite_memory` is 48 MB + 5 bytes per byte of the file + 300 per byte of code.
+- **Why:** nothing is skipped (user, 2026-12-27): without libLLVM `nm` and `ar` stop (deny) or
+  crash (warn), tested. Per byte of code, every measured module above 1 MB takes 256 to 305 bytes,
+  so one factor is enough once code is what is counted.
+- **Test:** `test_deploy.py`: large modules last and alone, the notices, none when quiet, largest
+  first when there is room; the estimates against six measured peaks; read-only data in an
+  executable segment; `rewrite --exclude`.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`
@@ -3232,8 +3256,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **gdb breakpoints in rewritten code do not hit** (3 coreutils tests skip themselves).
   `r_brk` and the SystemTap probes are in the original code, so gdb does not see library
   loads under the binCFI loader. This is part of M7 (`.bincfi.map`).
-- **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is beyond the
-  Python rewriter: about 7 minutes and 15 GB. Phase 2.
+- **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is slow in the
+  Python rewriter: 8 to 13 minutes and more than 14 GB (DEP-12). Phase 2.
 
 ### Known gaps after M5b (2026-12-21)
 

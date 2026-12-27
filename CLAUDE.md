@@ -75,7 +75,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
 | Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
 | Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `is_program`, `starts_programs`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
-| Prewarm's scheduling (processes, memory, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `default_jobs` |
+| Prewarm's scheduling (processes, memory, large modules last, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `code_size`, `large_notice`, `default_jobs` |
 | Progress display | progress.py `Progress` (`plan`, `begin`, `stage`, `end`; `one` for a command's own rewrite); a rewrite reports through `rewrite(stage=)` |
 | CLI | cli.py `main` and its `cmd_*` functions; jit/cli.py `cmd_jit` |
 
