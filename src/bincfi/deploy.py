@@ -5,18 +5,22 @@ and filling the store ahead of time (docs/design.md, "Deployment").
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from bincfi import abi, store
 from bincfi.elf import ElfImage, UnsupportedBinary
+from bincfi.progress import SILENT, TICK, WEIGHT_BASE, Progress
 
 LOADER = Path("/lib64/ld-bincfi64.so.2")  # the instrumented loader, installed by root
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
@@ -369,6 +373,8 @@ REWRITE_BASE = 48 << 20
 REWRITE_PER_CODE_BYTE = 320
 # The share of the memory available at the start that rewrites may use together.
 REWRITE_BUDGET = 0.85
+STAGE_EVERY = 0.25  # seconds between two reports of a rewrite within one stage
+PR_SET_PDEATHSIG = 1
 
 
 def find_library(name: str, dirs: Iterable[Path] = LIBRARY_DIRS) -> Path | None:
@@ -470,10 +476,10 @@ def auto_manifests(names: Iterable[str]) -> dict[str, str]:
 
 
 def default_jobs() -> int:
-    """Rewrites to run at once: half the cores, as many as memory allows, at most 8 (each
-    still waits for its own estimated memory: `_put_parallel`)."""
-    cores = os.cpu_count() or 1
-    return max(1, min(cores // 2, available_memory() // REWRITE_MEMORY, 8))
+    """Rewrites to run at once: half the cores, at most 8. Memory is `_put_parallel`'s
+    business: it starts a rewrite only when its own estimate fits (most modules need under
+    128 MB, so a flat share per job left one job on a busy machine)."""
+    return max(1, min((os.cpu_count() or 1) // 2, 8))
 
 
 @dataclass
@@ -499,6 +505,7 @@ def prewarm_modules(
     found: dict[str, str] | None = None,
     extra: Iterable[tuple[Path, str]] = (),
     skip: Iterable[str] = (),
+    display: Progress = SILENT,
 ) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
@@ -544,6 +551,7 @@ def prewarm_modules(
     programs = [run for p in programs for run in script_programs(p) or [Path(p)]]  # a script: its interpreters (DEP-5)
     named = {os.path.realpath(p) for p in programs if Path(p).exists()}
     for top in [*programs, *manifest]:
+        display.finding("Finding libraries", f"{len(out)} found", os.path.basename(top))
         add(Path(top))
     pending = [p for p in (Path(x) for x, _ in extra) if p.exists()]
     for path, why in extra:
@@ -561,6 +569,7 @@ def prewarm_modules(
                 if real in scanned:
                     continue
                 scanned.add(real)
+                display.finding("Finding libraries", f"{len(out)} found", f"scanning {os.path.basename(real)}")
                 for cand, why in disc.module_candidates(path, named=real in named):
                     pending += add(cand, why)
             if len(out) >= disc.MAX_MODULES:
@@ -594,16 +603,33 @@ def _put(root: Path, path: Path, options: dict) -> tuple[Path | None, float, str
         return None, time.monotonic() - t0, str(exc) or type(exc).__name__
 
 
+def code_size(path: Path) -> int:
+    """Bytes in the module's executable segments: what its rewrite's time and memory grow with."""
+    st = os.stat(path)
+    return _code_size(str(path), st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=None)
+def _code_size(path: str, mtime: int, size: int) -> int:
+    return sum(seg.filesz for seg in ElfImage.from_path(path).load_segments if seg.executable)
+
+
 def rewrite_memory(path: Path) -> int:
     """Estimated peak memory of rewriting `path`: a base, the file, and a share per byte of
     code (the measurements at REWRITE_BASE; an overestimate for the largest modules, which
     are rewritten alone anyway)."""
     try:
-        size = path.stat().st_size
-        code = sum(seg.filesz for seg in ElfImage.from_path(path).load_segments if seg.executable)
+        return REWRITE_BASE + path.stat().st_size + REWRITE_PER_CODE_BYTE * code_size(path)
     except Exception:
         return REWRITE_MEMORY
-    return REWRITE_BASE + size + REWRITE_PER_CODE_BYTE * code
+
+
+def rewrite_weight(path: Path) -> int:
+    """How long rewriting `path` takes, in bytes of code, for the progress bar."""
+    try:
+        return WEIGHT_BASE + code_size(path)
+    except Exception:
+        return WEIGHT_BASE
 
 
 def available_memory() -> int:
@@ -614,15 +640,87 @@ def available_memory() -> int:
         return REWRITE_MEMORY
 
 
-def _put_child(conn, root: Path, path: Path, options: dict) -> None:
-    """A rewrite in its own process: the first one the kernel's OOM killer takes (it can be
-    redone; the user's other processes cannot), and its memory goes back when it exits."""
+def resident(pid: int) -> int:
+    """The memory process `pid` has now, or 0 if it is gone."""
     try:
-        Path("/proc/self/oom_score_adj").write_text("1000")
-    except OSError:
-        pass
-    conn.send(_put(root, path, options))
-    conn.close()
+        return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+class PrewarmStopped(KeyboardInterrupt):
+    """Ctrl+C while rewriting: `done` of `total` modules are in the store and stay there."""
+
+    def __init__(self, done: int, total: int):
+        super().__init__()
+        self.done, self.total = done, total
+
+
+STOP_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+def _put_child(conn, root: Path, path: Path, options: dict, parent: int) -> None:
+    """A rewrite in its own process: the first one the kernel's OOM killer takes (it can be
+    redone; the user's other processes cannot), and its memory goes back when it exits. It
+    sends ("stage", name, share) while it works and ("done", result) at the end.
+
+    Ctrl+C reaches the whole foreground process group: only the parent acts on it, and stops
+    the rewrites with SIGTERM. SIGTERM unwinds as an exception, so that the unfinished file in
+    the store and the assembler's directory are removed; so do SIGHUP (the terminal was closed)
+    and the parent's death (a parent killed by `timeout` left libLLVM's rewrite running)."""
+
+    def stopped(signum, frame):
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(1)
+
+    sent = [0.0, ""]
+
+    def stage(name: str, share: float) -> None:
+        now = time.monotonic()
+        if name != sent[1] or now - sent[0] >= STAGE_EVERY:
+            sent[:] = now, name
+            conn.send(("stage", name, share))
+
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, stopped)
+        signal.signal(signal.SIGHUP, stopped)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        if os.getppid() != parent:
+            raise SystemExit(1)
+        try:
+            Path("/proc/self/oom_score_adj").write_text("1000")
+        except OSError:
+            pass
+        conn.send(("done", _put(root, path, {**options, "stage": stage})))
+        conn.close()
+    except BaseException:  # stopped: no result, and no time spent on freeing gigabytes of objects
+        os._exit(1)
+
+
+@dataclass
+class _Running:
+    process: object
+    reader: object
+    estimate: int  # peak memory
+    group: list[PrewarmEntry]
+    started: float
+    open: bool = True
+    result: tuple[Path | None, float, str] | None = None
+
+    def receive(self, stage: Callable[[str, float], None]) -> None:
+        """Take what the process has sent."""
+        try:
+            while self.open and self.reader.poll():
+                kind, *rest = self.reader.recv()
+                if kind == "done":
+                    self.result = rest[0]
+                else:
+                    stage(*rest)
+        except (EOFError, OSError):
+            self.open = False
 
 
 def _put_parallel(
@@ -632,47 +730,87 @@ def _put_parallel(
     jobs: int,
     finish: Callable[[list[PrewarmEntry], tuple[Path | None, float, str]], None],
     budget: int | None = None,
+    display: Progress = SILENT,
 ) -> None:
     """Rewrite each group's module in a forked process of its own, at most `jobs` at once and
-    within a memory budget (REWRITE_BUDGET of what is available now): a module starts when
-    its estimated peak (rewrite_memory) fits beside those running, largest first; one that
-    fits nowhere runs alone. A process killed (the OOM killer) fails its module only."""
+    within a memory budget: a module starts when its estimated peak (rewrite_memory) fits
+    beside those running, largest first; one that fits nowhere runs alone. The budget is
+    REWRITE_BUDGET of the memory available, read again before each start, since other programs'
+    use changes during a run (`budget`: a fixed one). A process killed (the OOM killer) fails
+    its module only. Ctrl+C stops them all and raises PrewarmStopped."""
     import multiprocessing
     from multiprocessing.connection import wait
 
     ctx = multiprocessing.get_context("fork")
-    budget = int(available_memory() * REWRITE_BUDGET) if budget is None else budget
     queue = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
-    running: dict = {}  # sentinel -> (process, reader, estimate, group, start)
-    used = 0
-    while queue or running:
-        i = 0
-        while len(running) < jobs and i < len(queue):
-            est, group = queue[i]
-            if running and used + est > budget:
-                i += 1
-                continue
-            del queue[i]
-            reader, writer = ctx.Pipe(duplex=False)
-            proc = ctx.Process(target=_put_child, args=(writer, root, group[0].path, options), daemon=True)
+    display.plan([(rewrite_weight(g[0].path), False) for _, g in queue])
+    running: dict[int, _Running] = {}  # by the process's sentinel
+    done = 0
+
+    def fits(estimate: int) -> bool:
+        if not running:
+            return True
+        if budget is not None:
+            return sum(r.estimate for r in running.values()) + estimate <= budget
+        to_come = sum(max(0, r.estimate - resident(r.process.pid)) for r in running.values())
+        return to_come + estimate <= available_memory() * REWRITE_BUDGET
+
+    def start(estimate: int, group: list[PrewarmEntry]) -> None:
+        path = group[0].path
+        reader, writer = ctx.Pipe(duplex=False)
+        proc = ctx.Process(target=_put_child, args=(writer, root, path, options, os.getpid()), daemon=True)
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)  # until the child handles them
+        try:
             proc.start()
-            writer.close()
-            running[proc.sentinel] = (proc, reader, est, group, time.monotonic())
-            used += est
-        for sentinel in wait(list(running)):
-            proc, reader, est, group, t0 = running.pop(sentinel)
-            used -= est
-            try:
-                result = reader.recv()
-            except (EOFError, OSError):
-                proc.join()
-                code = proc.exitcode
-                why = (f"killed by signal {-code}" + (" (out of memory?)" if code == -9 else "")
-                       if code is not None and code < 0 else f"rewrite process exited with status {code}")
-                result = (None, time.monotonic() - t0, why)
-            reader.close()
-            proc.join()
-            finish(group, result)
+            running[proc.sentinel] = _Running(proc, reader, estimate, group, time.monotonic())
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+        writer.close()
+        display.begin(proc.sentinel, path.name, rewrite_weight(path))
+
+    try:
+        while queue or running:
+            i = 0
+            while len(running) < jobs and i < len(queue):
+                if fits(queue[i][0]):
+                    start(*queue.pop(i))
+                else:
+                    i += 1
+            ready = wait([*running, *(r.reader for r in running.values() if r.open)], timeout=TICK)
+            for sentinel, r in list(running.items()):
+                r.receive(lambda name, share: display.stage(sentinel, name, share))
+                if sentinel not in ready:
+                    continue
+                r.process.join()
+                r.receive(lambda name, share: None)  # sent between the two looks
+                if r.result is None:
+                    code = r.process.exitcode
+                    why = (f"killed by signal {-code}" + (" (out of memory?)" if code == -9 else "")
+                           if code is not None and code < 0 else f"rewrite process exited with status {code}")
+                    r.result = None, time.monotonic() - r.started, why
+                r.reader.close()
+                del running[sentinel]
+                display.end(sentinel)
+                done += r.result[0] is not None
+                finish(r.group, r.result)
+            display.tick()
+    except KeyboardInterrupt:
+        raise PrewarmStopped(done, len(work)) from None
+    finally:
+        _stop([r.process for r in running.values()])
+
+
+def _stop(processes: list, patience: float = 5.0) -> None:
+    """End rewrites: SIGTERM, so that they remove their unfinished files; SIGKILL for one
+    that does not end."""
+    for p in processes:
+        p.terminate()
+    end = time.monotonic() + patience
+    for p in processes:
+        p.join(max(0.0, end - time.monotonic()))
+        if p.is_alive():
+            p.kill()
+            p.join()
 
 
 def prewarm(
@@ -688,6 +826,7 @@ def prewarm(
     skip: Iterable[str] = (),
     dry_run: bool = False,
     refresh: bool = False,
+    display: Progress = SILENT,
     **rewrite_options,
 ) -> list[PrewarmEntry]:
     """Rewrite into the store every module the programs and the manifest need that it does
@@ -695,13 +834,20 @@ def prewarm(
     first, as memory allows (`_put_parallel`). Modules with the same build-id are rewritten once. `exclude`: files to leave out
     (a program `bincfi rewrite` has just written a copy of). `discover`, `extra` and `skip`: as in
     `prewarm_modules`; an entry discovery brought in says why in `found`. `dry_run`: decide,
-    rewrite nothing (status "to rewrite"). `rewrite_options` go to `store.put` (`loader`)."""
+    rewrite nothing (status "to rewrite"). `progress` is called with each entry when it is
+    settled; `display` shows what is being done (progress.py). `rewrite_options` go to
+    `store.put` (`loader`)."""
 
     entries: list[PrewarmEntry] = []
     pending: dict[str, list[PrewarmEntry]] = {}
     excluded = {os.path.realpath(p) for p in exclude}
     found: dict[str, str] = {}
-    for name, path in prewarm_modules(programs, manifest, discover=discover, found=found, extra=extra, skip=skip):
+    with display.ticking():
+        modules = prewarm_modules(
+            programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display
+        )
+    for n, (name, path) in enumerate(modules):
+        display.finding("Checking the store", f"{n} of {len(modules)}", name)
         real = os.path.realpath(path) if path is not None else f"?{name}"
         why = found.get(real, "")
         if path is not None and real in excluded:
@@ -742,12 +888,7 @@ def prewarm(
             if progress:
                 progress(e)
 
-    work = sorted(pending.values(), key=lambda g: -g[0].path.stat().st_size)
-    jobs = jobs or default_jobs()
-    if jobs == 1 or len(work) <= 1:
-        for group in work:
-            finish(group, _put(root, group[0].path, rewrite_options))
-    elif work:
-        _put_parallel(root, work, rewrite_options, jobs, finish)
+    if pending:
+        _put_parallel(root, list(pending.values()), rewrite_options, jobs or default_jobs(), finish, display=display)
     return entries
 

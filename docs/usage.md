@@ -95,7 +95,7 @@ bincfi rewrite /usr/bin/sort -o sort.cfi --prewarm
   unwind tables: 118 translated FDEs, 12336 bytes
   time analyze 0.39s, emit 0.11s, assemble 0.04s, write 0.03s
   interpreter: /lib64/ld-bincfi64.so.2
-  store: 6 modules (6 rewritten), /home/you/.cache/bincfi/store
+  store: 6 modules (6 rewritten) in 40s, /home/you/.cache/bincfi/store
 ```
 
 The copy keeps every byte of the original, but its original code is mapped without execute permission: only the translated code runs, and data a program keeps inside its code reads as before. "Targets" are the addresses indirect branches may reach (section 6).
@@ -137,8 +137,21 @@ bincfi prewarm /usr/bin/sort /usr/bin/head
   ...
   rewritten   /usr/bin/head  (0.2 s)
   rewritten   /usr/bin/sort  (0.4 s)
-8 modules: 2 rewritten, 6 cached; store /home/you/.cache/bincfi/store
+8 modules: 2 rewritten, 6 cached in 1s; store /home/you/.cache/bincfi/store
 ```
+
+On a terminal, a progress display replaces the list, and only modules that failed stay on the screen (`-v` prints the list there too):
+
+```
+[############............]  52%   4 of 7 modules   about 10s left
+  libc.so.6         analyzing 32%        2s
+  libm.so.6         translating 0%       2s
+  libpcre2-8.so.0   translating 19%      2s
+```
+
+The first line is the whole: a bar, the modules finished, and the time left once there is enough to go on. The bar counts code, not modules, so one large library doesn't look like the last small step. Below it is each module in work, with its stage (analyzing, translating, assembling, writing) and how long it has taken so far. `rewrite`, `store put`, `analyze`, `install-loader` and `jit enable` show the same for their module. It goes to stderr; when that isn't a terminal, a plain line appears every 10 seconds instead. `-q` turns it off.
+
+**Ctrl+C** stops a prewarm at any time. Finished modules stay in the store, unfinished files are removed, and the same command goes on from there.
 
 ```bash
 bincfi run sort data.txt
@@ -181,7 +194,7 @@ Each module found says why:
 
 **Cost.** With an empty store, `bincfi prewarm /usr/bin/curl -j 8` rewrites 335 modules in 34 s, using about 1 GB of memory. 299 of them were found this way, most of them glibc's converters and NSS modules, which every program shares. Later programs rewrite only what is new. A module found this way that can't be rewritten (one without a build-id, say) is listed, but the command still succeeds.
 
-Rewrites run in parallel as memory allows. Each module's peak memory is estimated from its code size (about 300 bytes per byte of code), and a module that doesn't fit beside the others runs alone. Each rewrite runs in its own process, which the kernel kills first if memory runs out, so the failure is that module's alone. The largest module you're likely to meet is libLLVM: BFD loads it through LLVM's linker plugin when LLVM is installed. It takes 8 to 13 minutes and about 14 GB of memory. On a smaller machine, leave it out with `--exclude '*/libLLVM*'`. `nm` and `ar` then stop in `deny` mode if they load the plugin.
+Rewrites run in parallel, at most 8 at once and half the machine's cores (`-j N` for another number), as memory allows. Each module's peak memory is estimated from its code size (about 300 bytes per byte of code) and compared with the memory free at that moment, and a module that doesn't fit beside the others runs alone. Each rewrite runs in its own process, which the kernel kills first if memory runs out, so the failure is that module's alone. The largest module you're likely to meet is libLLVM: BFD loads it through LLVM's linker plugin when LLVM is installed. It takes 8 to 13 minutes and about 14 GB of memory. On a smaller machine, leave it out with `--exclude '*/libLLVM*'`. `nm` and `ar` then stop in `deny` mode if they load the plugin.
 
 **Options:**
 
@@ -431,7 +444,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 |---|---|
 | `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
-| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover] [--refresh]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
+| `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--exclude GLOB] [--no-discover] [--refresh] [-j N] [-q\|-v]` | Rewrite programs and everything they load or start into the store, predicted from their strings, directories and manifests. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |

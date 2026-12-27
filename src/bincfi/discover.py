@@ -40,7 +40,7 @@ from pathlib import Path
 
 from bincfi.elf import ElfImage
 
-PRINTABLE_TAIL = re.compile(rb"[\x20-\x7e]{4,}$")  # a C string: the printable run before its NUL
+PRINTABLE = bytes(range(0x20, 0x7F))
 SO_NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.so(?:\.[0-9]+)*")
 PATH_CHARS = re.compile(r"[A-Za-z0-9_./+-]+")
 PRINTF = re.compile(r"%[-+ #0-9.]*(?:hh|h|ll|l|z)?[sdiux]")
@@ -174,8 +174,14 @@ def strings(image: ElfImage) -> set[str]:
     out: set[str] = set()
     for b in blobs:  # only strings that can name a module: with a slash or ".so" (most are neither)
         for piece in b.split(b"\0"):
-            if (b"/" in piece or b".so" in piece) and (m := PRINTABLE_TAIL.search(piece)):
-                out.add(m.group(0).decode().strip())
+            if b"/" in piece or b".so" in piece:
+                # A C string: the printable run before its NUL (or before a newline there).
+                # Not a regular expression: a search for `[ -~]{4,}$` is quadratic in the length
+                # of a run, and Go programs hold megabytes of text without a NUL.
+                piece = piece.removesuffix(b"\n")
+                tail = piece[len(piece.rstrip(PRINTABLE)) :]
+                if len(tail) >= 4:
+                    out.add(tail.decode().strip())
     return out
 
 

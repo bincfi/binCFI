@@ -2447,6 +2447,35 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   rewrote libLLVM alone in 482 s at a 14.6 GB peak, and nothing was killed.
 - **Commit:** (this change).
 
+### DEP-9 A long prewarm looked hung, ran one rewrite at a time, and left files when stopped
+- **Where:** `bincfi rewrite /usr/bin/ls -o ls.cfi --prewarm` on a machine whose memory another
+  program was using (2.6 GB free): 732 rewrites, about 2 minutes, no output. `/usr/bin/as`, the
+  same way, was at libLLVM (minutes) when the user stopped it.
+- **Symptom:**
+  - Nothing on the screen: `rewrite --prewarm` passed no `progress`, and `prewarm` prints a
+    module only once it is finished.
+  - One rewrite at a time: `default_jobs` allowed 1.5 GB for each, though 735 of the 782
+    modules of such a set are estimated below 128 MB.
+  - Ctrl+C left an empty file in the store: the parent ended its rewrites before they could
+    remove it. A parent killed by `timeout` left libLLVM's rewrite running.
+- **Fix:**
+  - `progress.py`: a bar weighted by code size, and each module in work with its stage, percentage
+    and time. The rewriter reports its stages (`rewrite(stage=)`); a rewrite in a process of its
+    own sends them through the pipe that returns its result.
+  - `_put_parallel` alone decides by memory: at most 8 jobs, each started when its estimate fits
+    the memory free at that moment. A single job goes the same way.
+  - Only the parent acts on Ctrl+C; it ends the rewrites with SIGTERM, which unwinds as an
+    exception, as do SIGHUP and the parent's death (`PR_SET_PDEATHSIG`).
+  - Discovery's string scan is linear: its regular expression was quadratic in the length of a
+    printable run, and held the interpreter for 7 s on a Go program (`snapctl`).
+- **Why:** a command that is silent for a minute cannot be told from one that hangs, and the
+  count of finished modules says nothing while one large module is in work.
+- **Test:** `test_progress.py`: on a pseudo-terminal, no silence of 2 s while one module is
+  rewritten, in the command's own process and in another; the bar, the time left, plain lines off
+  a terminal; Ctrl+C, a closed terminal and a killed parent leave no process and no unfinished
+  file; jobs under low memory. The scan gives the same strings on the 781 modules of `as`'s set.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

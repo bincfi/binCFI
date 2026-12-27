@@ -104,6 +104,7 @@ from __future__ import annotations
 
 import importlib.resources
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from bincfi import abi
@@ -263,7 +264,9 @@ class Emitter:
         ffi=None,
         debug_options: bool = False,
         jit=None,
+        report: Callable[[float], None] | None = None,
     ):
+        self.report = report  # told the share of the instructions translated (progress.py)
         for addr in sorted(relax):
             kind = analysis.branches.get(addr)
             if kind not in sites.RELAXABLE:
@@ -636,6 +639,8 @@ class Emitter:
         frames = self.frames
         for k, insn in enumerate(insns):
             nxt = insns[k + 1] if k + 1 < len(insns) else None
+            if self.report is not None and k % 4096 == 0:
+                self.report(k / len(insns))
             if self.annotate:
                 out.append(f"# {insn}")
             if self.stubs and frames.run_starting(insn.addr) is not None:
@@ -852,5 +857,8 @@ def emit_module(
     ffi=None,
     debug_options: bool = False,
     jit=None,
+    report: Callable[[float], None] | None = None,
 ) -> EmittedModule:
-    return Emitter(analysis, layout or plan_layout(analysis), annotate, ldso, relax, ffi, debug_options, jit).emit()
+    return Emitter(
+        analysis, layout or plan_layout(analysis), annotate, ldso, relax, ffi, debug_options, jit, report
+    ).emit()
