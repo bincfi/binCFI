@@ -13,9 +13,10 @@
      4  u32 req, req_size    ({u32 return address}: the engine's verified allocation calls)
     12  u32 ent, ent_size    ({u32 address, u32 where its entry goes}, sorted: a function
                              entry's gate stub, a label entry's translation; 0 for a
-                             forwarded target, whose own short jump runs natively, and for
-                             a lone return. The runtime opens the pages these addresses are
-                             on.)
+                             forwarded target, whose own short jump runs natively, for a
+                             lone return, and for an island, the second jump of an entry
+                             with room for 2 bytes only. The runtime opens the pages these
+                             addresses are on.)
     20  u32 zone, zone_size  ({u32 lo, u32 hi}: static zones, original code that runs natively
                              in opted-in processes, V8's blob (C2); a record of 20 bytes has
                              none)

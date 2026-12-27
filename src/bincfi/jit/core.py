@@ -28,6 +28,7 @@ from bincfi.elf import constants as C
 PROT_WRITE = 2
 PROT_EXEC = 4
 ENTRY_SIZE = 5  # jmp rel32
+SHORT_SIZE = 2  # jmp rel8, to an island: a jmp rel32 in bytes nearby (cases.md JIT-21)
 REQUESTERS = {"mmap": "mmap", "mmap64": "mmap", "mprotect": "mprotect", "pkey_mprotect": "mprotect"}
 RAW_REQUESTERS = {9: "mmap", 10: "mprotect", 329: "mprotect"}
 EDX = frozenset({"edx", "rdx", "dx", "dl", "dh"})
@@ -88,15 +89,16 @@ class JitModule:
     entries: tuple[int, ...]  # function entries (a gate): A's functions and forwarded targets, sorted
     labels: tuple[int, ...] = ()  # label entries (a jump to the translation), sorted
     forwarded: tuple[tuple[int, int], ...] = ()  # (T, X): T's own 2-byte jmp goes to X's entry
-    unentered: tuple[tuple[int, str], ...] = ()  # labels of A left without an entry, and why
     native: tuple[int, ...] = ()  # members of A that are a lone `ret`, run natively
     zones: tuple[tuple[int, int], ...] = ()  # static zones [lo, hi): original code run natively in opted-in processes
+    islands: tuple[tuple[int, int], ...] = ()  # (T, I): entry T is a 2-byte jmp to I, which holds its jmp rel32
 
     @property
     def opened(self) -> tuple[int, ...]:
-        """The addresses whose bytes run natively: the entries, the forwarded targets (their own
-        short jump) and the lone returns."""
-        return tuple(sorted({*self.entries, *self.labels, *(t for t, _ in self.forwarded), *self.native}))
+        """The addresses whose bytes run natively: the entries and their islands, the forwarded
+        targets (their own short jump) and the lone returns."""
+        forwarded, islands = (t for t, _ in self.forwarded), (i for _, i in self.islands)
+        return tuple(sorted({*self.entries, *self.labels, *forwarded, *islands, *self.native}))
 
     @property
     def pages(self) -> tuple[int, ...]:
@@ -255,76 +257,109 @@ PADDING = frozenset({"nop", "int3"})
 
 
 class _Rules:
-    """The entry rule (docs/design.md "JIT engines" item 2). An entry over T needs:
-    1. known bytes: [T, T+5) are reachable decoded instructions of T's FDE; where the FDE ends
-       sooner, the rest is alignment padding: nop or int3, in no FDE, never reached
-       (functions of 1 to 4 bytes in builds without endbr64; cases.md JIT-8);
-    2. no other entry starting in T+1..T+4. Direct branch targets and targets of other classes
+    """The entry rule (docs/design.md "JIT engines" item 2). Every member T of A is entered in
+    one of these ways, or the module is no engine module. An entry of n bytes over T (n = 5, a
+    `jmp rel32`; or 2, see 5) needs 1 to 3:
+    1. known bytes: [T, T+n) are reachable decoded instructions of T's FDE; where the FDE ends
+       sooner, the rest is alignment padding: nop or int3, in no FDE (functions of 1 to 4
+       bytes in builds without endbr64; cases.md JIT-8). Padding the analysis reaches counts
+       too: a function that ends in undefined behaviour falls through into it (JIT-22), and
+       only translated code can do that, which never runs original bytes;
+    2. no other entry starting in T+1..T+n-1. Direct branch targets and targets of other classes
        there do not matter: only translated code transfers to them, and translated code never
        runs original bytes (cases.md JIT-9);
-    3. nothing reading the bytes: no relocated data pointer into T+1..T+4 (in a
-       position-independent module a word without a relocation is not an address, cases.md
-       JIT-10; scanned words count in position-dependent modules), no RIP-relative operand
-       reading [T, T+5) but a `lea T`;
-    4. forwarding: T starting with a 2-byte `jmp X` that fails rule 1 gets no bytes; X gets the
-       entry instead, with T's kind, and T's own jump runs natively (cases.md JIT-11);
-    5. a lone return: T starting with a `ret` that fails rule 1 (a 1-byte function with the next
-       FDE right after it) gets no bytes and runs natively: it returns to its caller as the
-       original does, and touches no shadow stack entry (cases.md JIT-15)."""
+    3. nothing reading the bytes: no relocated data pointer into T+1..T+n-1, no RIP-relative
+       operand that reads [T, T+n), no address in it that the program loads and then reads
+       through. A word in the data without a relocation is a number, not a pointer (cases.md
+       JIT-10, also for fixed-address programs), and a `lea` alone computes an address and
+       reads nothing (JIT-23).
+    Where 5 bytes do not pass:
+    4. a 2-byte `jmp X` or a `ret` that fails rule 1 gets no bytes. The jump runs natively and X
+       gets the entry instead, with T's kind (forwarding; cases.md JIT-11). The return runs
+       natively: it returns to its caller as the original does, and touches no shadow stack
+       entry (cases.md JIT-15);
+    5. anything else gets a 2-byte `jmp rel8` to an island within its reach: 5 bytes of padding,
+       or of known instructions, that no entry uses and nothing reads, holding T's `jmp rel32`
+       (cases.md JIT-21)."""
 
-    def __init__(self, a: Analysis):
+    def __init__(self, a: Analysis, zones: tuple[tuple[int, int], ...] = ()):
         self.a = a
+        self.zones = zones
         self.fdes = sorted((f.code_start, f.end) for f in a.eh.frame_entries if f.end > f.code_start)
         self.starts = [lo for lo, _ in self.fdes]
-        self.refs = set(relocation_code_pointers(a.image))
-        if not a.image.is_position_independent:
-            self.refs |= scanned_code_pointers(a.image, a.dis)
+        self.refs = relocation_code_pointers(a.image)
+        self.data = instruction_code_pointers(a.image, a.dis, a.reachable)[1]
         self.rip: dict[int, list] = {}
         for insn in a.dis.insns:
-            if insn.rip_ref is not None:
+            if insn.rip_ref is not None and insn.mnemonic != "lea":
                 self.rip.setdefault(insn.rip_ref, []).append(insn)
 
     def fde(self, x: int) -> tuple[int, int] | None:
         k = bisect.bisect_right(self.starts, x) - 1
         return self.fdes[k] if k >= 0 and self.fdes[k][0] <= x < self.fdes[k][1] else None
 
-    def known_bytes(self, t: int) -> str | None:
-        """Rule 1: None if [t, t+5) is code of t's FDE or padding after it, else why."""
+    def known_bytes(self, t: int, size: int = ENTRY_SIZE) -> str | None:
+        """Rule 1: None if [t, t+size) is code of t's FDE or padding after it, else why."""
         a, f = self.a, self.fde(t)
         if f is None:
             return "not inside an FDE"
         if not a.dis.is_boundary(t) or t not in a.reachable:
             return "not a decoded instruction"
         k, end, insns = a.dis.index_of(t), t, a.dis.insns
-        while end < t + ENTRY_SIZE and end < f[1]:
+        while end < t + size and end < f[1]:
             if k >= len(insns) or insns[k].addr != end or end not in a.reachable:
-                return "its first 5 bytes are not decoded instructions"
+                return f"its first {size} bytes are not decoded instructions"
             end = insns[k].end
             k += 1
         if end > f[1]:
             return "an instruction crosses its FDE's end"
-        while end < t + ENTRY_SIZE:  # alignment padding after the FDE
+        while end < t + size:  # alignment padding after the FDE
             if self.fde(end) is not None:
-                return f"its first 5 bytes leave its FDE (another starts at {end:#x})"
+                return f"its first {size} bytes leave its FDE (another starts at {end:#x})"
             insn = a.dis.at(end)
-            if insn is None or insn.mnemonic not in PADDING or end in a.reachable:
+            if insn is None or insn.mnemonic not in PADDING:
                 return f"the bytes after its FDE are not padding ({insn.mnemonic if insn else 'not decoded'})"
             end = insn.end
         return None
 
-    def read(self, t: int) -> str | None:
-        """Rule 3: None if nothing reads [t, t+5), else why."""
-        for x in range(t + 1, t + ENTRY_SIZE):
-            if x in self.refs:
-                return f"a data pointer points into its first 5 bytes ({x:#x})"
-        for x in range(t, t + ENTRY_SIZE):
+    def read(self, t: int, size: int = ENTRY_SIZE) -> str | None:
+        """Rule 3: None if nothing reads [t, t+size), else why."""
+        for x in range(t, t + size):
+            if x != t and x in self.refs:
+                return f"a data pointer points into its first {size} bytes ({x:#x})"
+            if x in self.data:
+                return f"the program reads its first {size} bytes through a pointer ({x:#x})"
             for insn in self.rip.get(x, ()):
-                if x != t or insn.mnemonic != "lea":
-                    return f"the instruction at {insn.addr:#x} reads its first 5 bytes ({x:#x})"
+                return f"the instruction at {insn.addr:#x} reads its first {size} bytes ({x:#x})"
         return None
 
+    def island(self, t: int, used: set[int]) -> int | None:
+        """Rule 5: 5 bytes for t's `jmp rel32` that a `jmp rel8` at t reaches: the nearest in
+        padding, else the nearest in known instructions. `used`: the bytes other entries take."""
+        base = t + SHORT_SIZE
+        near = sorted(range(base - 128, base + 128), key=lambda i: abs(i - base))
+        for padding_only in (True, False):
+            for i in near:
+                if self.free(i, used, padding_only):
+                    return i
+        return None
+
+    def free(self, i: int, used: set[int], padding_only: bool) -> bool:
+        """[i, i+5) can hold an island."""
+        for x in range(i, i + ENTRY_SIZE):
+            insn = self.a.dis.containing(x)
+            if insn is None or x in used or x in self.refs or any(lo <= x < hi for lo, hi in self.zones):
+                return False
+            if self.fde(x) is None:
+                known = insn.mnemonic in PADDING
+            else:
+                known = not padding_only and insn.addr in self.a.reachable
+            if not known:
+                return False
+        return self.read(i) is None
+
     def returns(self, t: int) -> bool:
-        """Rule 5: t starts with a `ret`."""
+        """Rule 4: t starts with a `ret`."""
         insn = self.a.dis.at(t)
         return insn is not None and insn.flow == Flow.RET and insn.mnemonic == "ret" and t in self.a.reachable
 
@@ -341,80 +376,91 @@ class EntryPlan:
     functions: tuple[int, ...]  # entries with a gate
     labels: tuple[int, ...]  # entries jumping straight to the translation
     forwarded: tuple[tuple[int, int], ...]  # (T, X): rule 4
-    unentered: tuple[tuple[int, str], ...]  # labels without an entry, and why
-    native: tuple[int, ...]  # rule 5
+    native: tuple[int, ...]  # rule 4
+    islands: tuple[tuple[int, int], ...]  # (T, I): rule 5
 
 
 def plan_entries(a: Analysis, allowed: Allowed) -> EntryPlan:
-    """How each member of A is entered; JitError if a function of A can take no entry (the
-    module is then no engine module). Every member of A must be a code-pointer constant or an
-    exported function."""
+    """How each member of A is entered; JitError if one of them can take no entry (the module
+    is then no engine module: JIT code would fault there). Every member of A must be a
+    code-pointer constant or an exported function."""
     if not allowed.functions and not allowed.labels:
         raise JitError("no allowed target")
     base = a.targets.of_class(TargetClass.CK) | set(exported_functions(a))
     outside = [t for t in (*allowed.functions, *allowed.labels) if t not in base]
     if outside:
         raise JitError(f"allowed target {outside[0]:#x} is no code-pointer constant")
-    rules = _Rules(a)
-    kind: dict[int, str] = {}  # entry -> "function" or "label"
+    rules = _Rules(a, allowed.zones)
+    kind = {**dict.fromkeys(allowed.labels, "label"), **dict.fromkeys(allowed.functions, "function")}
     forwarded: dict[int, int] = {}
-    unentered: dict[int, str] = {}
     native: set[int] = set()
-
-    def fail(t: int, k: str, why: str) -> None:
-        if k == "function":
-            raise JitError(f"no entry at {t:#x}: {why}")
-        unentered[t] = why
-
-    for k, ts in (("function", allowed.functions), ("label", allowed.labels)):
-        for t in ts:
-            why = rules.known_bytes(t)
-            if why is None:
-                kind[t] = "function" if k == "function" or kind.get(t) == "function" else k
-                continue
+    for t in kind:
+        if rules.known_bytes(t) is not None:
             x = rules.forward(t)
             if x is not None:
                 forwarded[t] = x
-                continue
-            if rules.returns(t):
+            elif rules.returns(t):
                 native.add(t)
-                continue
-            fail(t, k, why)
+    for x in {x for x in forwarded.values() if x in forwarded}:
+        del forwarded[x]  # a jump to a jump: the second gets an entry of its own (rule 5)
+    entries = {t: k for t, k in kind.items() if t not in forwarded and t not in native}
     for t, x in forwarded.items():
-        k = "function" if t in allowed.functions else "label"
-        why = rules.known_bytes(x)
+        if x not in native and entries.get(x) != "function":
+            entries[x] = kind[t]
+    starts = {*entries, *forwarded, *native}
+
+    def refused(t: int, size: int) -> str | None:
+        why = rules.known_bytes(t, size) or rules.read(t, size)
+        other = next((y for y in range(t + 1, t + size) if y in starts), None)
+        if why is None and other is not None:
+            why = f"another entry starts in its first {size} bytes ({other:#x})"
+        return why
+
+    short = []
+    used = {b for t in forwarded for b in (t, t + 1)} | native
+    for t in sorted(entries):
+        size, why = ENTRY_SIZE, refused(t, ENTRY_SIZE)
         if why is not None:
-            fail(t, k, f"forwarded to {x:#x}, which fails: {why}")
-            continue
-        kind[x] = "function" if k == "function" or kind.get(x) == "function" else kind.get(x, k)
-    entries = sorted(kind)
-    taken: set[int] = set(entries)
-    for t in entries:
-        why = rules.read(t)
-        if why is None and any(y in taken for y in range(t + 1, t + ENTRY_SIZE)):
-            why = "another entry starts in its first 5 bytes"
-        if why is not None:
-            sources = [s for s, x in forwarded.items() if x == t] or [t]
-            for src in sources:
-                fail(src, "function" if src in allowed.functions or kind[t] == "function" else "label", why)
-            taken.discard(t)
-            del kind[t]
-            for src in [s for s, x in forwarded.items() if x == t]:
-                del forwarded[src]
-    functions = tuple(t for t in sorted(kind) if kind[t] == "function")
-    labels = tuple(t for t in sorted(kind) if kind[t] == "label")
-    return EntryPlan(functions, labels, tuple(sorted(forwarded.items())), tuple(sorted(unentered.items())), tuple(sorted(native)))
+            size, still = SHORT_SIZE, refused(t, SHORT_SIZE)
+            if still is not None:
+                raise JitError(f"no entry at {t:#x}: {why}; {still}")
+            short.append(t)
+        used.update(range(t, t + size))
+    islands = {}
+    for t in short:
+        i = rules.island(t, used)
+        if i is None:
+            raise JitError(f"no entry at {t:#x}: no room for a jump within reach of a 2-byte one")
+        islands[t] = i
+        used.update(range(i, i + ENTRY_SIZE))
+    return EntryPlan(
+        tuple(t for t in sorted(entries) if entries[t] == "function"),
+        tuple(t for t in sorted(entries) if entries[t] == "label"),
+        tuple(sorted(forwarded.items())),
+        tuple(sorted(native)),
+        tuple(sorted(islands.items())),
+    )
 
 
-def with_entries(image, data: bytes, stubs: dict[int, int]) -> bytes:
-    """The file's bytes with `jmp stub` (e9 rel32) over the first 5 bytes of each allowed
-    target: the only change to a copy's original code (`stubs`: target -> its gate stub)."""
+def with_entries(image, data: bytes, stubs: dict[int, int], islands: dict[int, int] | None = None) -> bytes:
+    """The file's bytes with each allowed target's entry written: the only change to a copy's
+    original code. `stubs`: target -> its gate stub, or a label's translation; the `jmp` to it
+    (e9 rel32) is over the target's first 5 bytes, or at its island with a `jmp` there (eb
+    rel8) over the target's first 2."""
     out = bytearray(data)
-    for t, stub in sorted(stubs.items()):
-        off = image.vaddr_to_offset(t)
-        end = image.vaddr_to_offset(t + ENTRY_SIZE - 1)
-        rel = stub - (t + ENTRY_SIZE)
-        if off is None or end != off + ENTRY_SIZE - 1 or not -(1 << 31) <= rel < 1 << 31:
+    islands = islands or {}
+
+    def write(t: int, opcode: bytes, to: int, width: int) -> None:
+        size = 1 + width
+        off, end, rel = image.vaddr_to_offset(t), image.vaddr_to_offset(t + size - 1), to - (t + size)
+        half = 1 << (8 * width - 1)
+        if off is None or end != off + size - 1 or not -half <= rel < half:
             raise JitError(f"no room for an entry at {t:#x}")
-        out[off : off + ENTRY_SIZE] = b"\xe9" + rel.to_bytes(4, "little", signed=True)
+        out[off : off + size] = opcode + rel.to_bytes(width, "little", signed=True)
+
+    for t, stub in sorted(stubs.items()):
+        place = islands.get(t, t)
+        write(place, b"\xe9", stub, 4)
+        if place != t:
+            write(t, b"\xeb", place, 1)
     return bytes(out)

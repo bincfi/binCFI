@@ -2734,10 +2734,10 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   module was no engine module ("its first 5 bytes leave its FDE").
 - **Fix:** the bytes past the FDE's end may be overwritten when they are alignment padding:
   decoded as nop or int3, in no FDE, not reached, and not read (rule 3 applies to all 5 bytes).
-- **Why:** padding is no code and no data: nothing reaches or reads it. A function followed
-  directly by another FDE still gets no entry (or is forwarded, JIT-11).
-- **Test:** `test_jit_entries::test_tiny_function_takes_the_padding_after_it`,
-  `test_function_without_room_makes_the_module_unsupported`.
+- **Why:** padding is no code and no data: nothing reaches or reads it. (Padding that the
+  analysis does reach: JIT-22. A function followed directly by another FDE: JIT-11, JIT-15,
+  JIT-21.)
+- **Test:** `test_jit_entries::test_tiny_function_takes_the_padding_after_it`.
 - **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
 
 ### JIT-9 A direct branch target inside an entry's bytes does not matter (PHP's VM, GCC's tail merging)
@@ -2764,12 +2764,19 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Shape:** an aligned word in the data equals an instruction boundary inside T's first 5
   bytes. binCFI's word scan counts such words as code pointers.
 - **Symptom:** v1 counted scanned words as data pointers into the entry and refused it.
-- **Fix:** in a position-independent module only a relocated word is a pointer; scanned words
-  count in position-dependent modules, as for the allowed set itself (JIT-6).
+- **Fix:** only a relocated word is a pointer into an entry's bytes. Until nodejs.org's builds,
+  scanned words still counted in fixed-address programs; now they do not count there either.
 - **Why:** a PIE or shared object cannot hold an absolute address without a relocation: the
-  word is a number that happens to match.
+  word is a number that happens to match. A fixed-address program's pointers have no
+  relocations, so there a match is ambiguous, and Node 18.20.8's `node` has one that not even
+  a 2-byte entry avoids (0xc0b8e1, one byte into an address-taken function: three words at
+  odd offsets of ICU's character tables). What a word would have to be to matter is a pointer
+  the program reads its own code through. Position-independent builds, where every pointer
+  has a relocation, have none: 34 PHP modules in 17 roots and nodejs.org's Node 26.15.1 and
+  27.0.0-alpha hold no relocated pointer inside the first 5 bytes of an address-taken function
+  (2026-12-26). A read the code makes itself (an operand, or an address it loads and reads through) still counts.
 - **Test:** `test_jit_entries::test_number_in_the_data_of_a_pic_module_is_no_pointer` (the word
-  is in binCFI's word scan, which v1 used).
+  is in binCFI's word scan, which v1 used), `test_number_in_the_data_of_a_fixed_address_program`.
 - **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
 
 ### JIT-11 A 2-byte jump at a member of A: forwarded to its target's entry
@@ -2788,24 +2795,21 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_jit_entries::test_two_byte_jump_forwards_to_its_target`.
 - **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
 
-### JIT-12 Labels closer than 5 bytes: the later one gets the entry, the other is reported (openSUSE's timelib)
+### JIT-12 Labels closer than 5 bytes: the earlier one gets a 2-byte jump (openSUSE's timelib)
 - **Transfer:** JIT code → static code: label entries (jit/core.py `plan_entries`).
 - **Where:** PHP 8.2 on openSUSE Leap 15.6 (`php`: 6 labels of timelib's date scanner, a
   re2c computed-goto table, e.g. 0x47ef70 and 0x47ef74).
 - **Shape:** two code-pointer labels 4 bytes apart: the first label's instruction is 4 bytes
   (`add $1,%rbx`), then the second label.
-- **Symptom:** two 5-byte entries cannot both be written.
-- **Fix:** the later label gets its entry; the earlier one gets none and the rewrite summary
-  reports it ("N labels without an entry"). JIT code reaching it would fault on its closed
-  page: fail closed. A *function* that can get no entry still makes the module no engine
-  module.
-- **Why:** labels in A are every code-pointer label inside an engine module's functions (user,
-  2026-12-25), which includes computed-goto tables of code no JIT enters (a date scanner).
-  Refusing the engine for them would leave openSUSE's PHP without its JIT for nothing; none of
-  the 5.2 million JIT units scanned in Phase 0 refers to such a label.
+- **Symptom:** two 5-byte entries cannot both be written. At first the earlier label got none
+  and the summary reported it: JIT code reaching it would have faulted.
+- **Fix:** the earlier label gets a 2-byte jump to an island (JIT-21). Every member of the
+  allowed set, function or label, now has an entry, or the module is no engine module.
+- **Why:** user, 2026-12-26: an allowed set with members that cannot be entered is wrong, however
+  unlikely the call.
 - **Test:** `test_jit_entries::test_labels_too_close_for_two_entries`,
   `test_relocated_pointer_into_the_entry`.
-- **Commit:** the commit "JIT v2 Phase 2: PHP 8's opcache JIT (8.0 to 8.6)".
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
 
 ### JIT-13 opcache's allocation sites: every request of executable memory in its modules
 - **Transfer:** none; the engine's facts (jit/engines/opcache.py `facts`).
@@ -2968,6 +2972,96 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   entries to targets no build has, untested.
 - **Test:** `test_v8::test_v8_engine_with_a_blob_exit`.
 - **Commit:** the commit "Review of PR #21: blob pointers, blob exits, JT-20's slot writes".
+
+### JIT-21 A member of A with room for 2 bytes but not 5: a short jump to an island
+- **Transfer:** JIT code → static code (jit/core.py `_Rules.island`, rule 5; `with_entries`).
+- **Where:** nodejs.org's Node 22.24.0 (0xe73f12) and 23.11.1 (0xebdf00); openSUSE's PHP labels
+  (JIT-12).
+- **Shape:** an address-taken function of 2 bytes, `ud2` (GCC's body for a function whose every
+  path is undefined), with the next FDE right after it.
+- **Symptom:** a 5-byte jump would overwrite the next function's first bytes: the module was
+  refused ("its first 5 bytes leave its FDE").
+- **Fix:** T gets `jmp rel8` (eb) to an island: 5 bytes within its reach, -128..+127, that hold
+  T's `jmp rel32` to its gate stub. An island is alignment padding if there is some in reach,
+  else decoded instructions of a function; no entry, forwarded jump, lone return or other island
+  uses its bytes, no static zone holds them, and nothing reads them. Its page is opened like an
+  entry's.
+- **Why:** the copy's original code runs natively only at entries, so any other byte of it is
+  free. This is how the old overlay (rewrite/overlay.py, removed in `fc4880f`) placed its short
+  jumps; its last resort for one byte, an int3, is not taken over (user, 2026-12-26). Moving the
+  function instead would mean changing every pointer to it, and a fixed-address program's
+  pointers cannot be told from numbers (JIT-10). A 1-byte function that is no `ret` (JIT-15),
+  with an FDE right after it, still makes the module no engine module; no build measured has one.
+- **Test:** `test_jit_entries::test_function_with_room_for_a_short_jump_only`,
+  `test_two_byte_jump_to_a_two_byte_jump`, `test_islands_do_not_overlap`,
+  `test_an_island_stays_out_of_static_zones`,
+  `test_one_byte_function_makes_the_module_unsupported`.
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
+
+### JIT-22 A function that falls through into the padding after it
+- **Transfer:** JIT code → static code: the entry over a member of A (jit/core.py, rule 1).
+- **Where:** nodejs.org's Node 20.20.2 (2 functions), 25.9.0, 26.15.1 and 27.0.0-alpha (3 each).
+- **Shape:** `push %rbp; mov %rsp,%rbp` and nothing more: a function whose body is undefined
+  behaviour, 4 bytes, then nops. Or `xor %eax,%eax; ret` whose padding other code reaches.
+- **Symptom:** the analysis follows the fall-through, so the nops counted as reached code: no
+  padding (JIT-8), no entry, and the module was refused.
+- **Fix:** nop or int3 in no FDE is padding whether or not the analysis reaches it.
+- **Why:** only translated code can fall through into it, and that runs the padding's
+  translation, never these bytes.
+- **Test:** `test_jit_entries::test_function_that_falls_through_into_padding`.
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
+
+### JIT-23 A `lea` of an address inside an entry reads nothing
+- **Transfer:** JIT code → static code: the entry over a member of A (jit/core.py, rule 3).
+- **Where:** nodejs.org's Node 26.15.1 (0xd9ce60) and 27.0.0-alpha (0xe0dd10).
+- **Shape:** V8's `CodeRange::InitReservation` places its code range near the program's text:
+  it takes the address of a 6-byte function made for this
+  (`FunctionInStaticBinaryForAddressHint`) and rounds it, compiled as `lea T+1(%rip)` and
+  arithmetic.
+- **Symptom:** any RIP-relative operand on T+1..T+4 counted as a read of the entry's bytes.
+- **Fix:** a `lea` does not count. An address that the code loads and then reads through does
+  (targets.py `_points_to_data`), as does every other RIP-relative operand.
+- **Test:** `test_jit_entries::test_an_address_computed_from_the_entry_reads_nothing`,
+  `test_bytes_read_through_a_pointer_make_the_module_unsupported`.
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
+
+### JIT-24 nodejs.org's builds: how V8's blob accessors look
+- **Transfer:** none; the engine's facts (jit/engines/v8.py `_symbol`, `_accessor`, `find_v8_blob`).
+- **Where:** nodejs.org's x86-64 Linux binaries, Node 20 to 27.
+- **Shape:** Node 18 to 25 are fixed-address programs: the accessor of the blob's address is
+  `mov $blob,%eax; ret` from Node 20. From Node 24 V8's internal functions are not exported,
+  only named in .symtab. From Node 25 both accessors have a frame (`push %rbp; mov %rsp,%rbp;
+  ...; pop %rbp`). Node 27 (V8 15) has FDEs inside the blob, for JSEntry, JSConstructEntry and
+  JSRunMicrotasksEntry.
+- **Symptom:** no blob found: `node` crashed at start-up, with or without `--jitless`, and from
+  Node 24 the program was not even taken for a V8 engine.
+- **Fix:** the accessors are looked up in .dynsym, then .symtab; the two forms are read; an FDE
+  may lie inside the blob, but not cross its ends.
+- **Known limit:** a stripped build of Node 24 or later has neither name, and no blob is found.
+- **Test:** `test_v8::test_fixed_address_program_with_hidden_accessors`,
+  `test_accessors_with_a_frame`, `test_fde_inside_the_blob`.
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
+
+### JIT-25 V8's allowed set has no labels
+- **Transfer:** V8's JIT code and blob → the module's code (jit/engines/v8.py `facts`).
+- **Where:** every build; found on nodejs.org's fixed-address builds.
+- **Shape:** the allowed set took every code-pointer label inside a function, as PHP's does
+  (PHP's JIT jumps to its VM's handler labels). In a fixed-address program the word scan finds
+  labels that are numbers: 28,012 in Node 18.20.8, among them OpenSSL's error codes and ICU's
+  tables.
+- **Symptom:** labels too close to each other or to a function's start for an entry. In a first
+  version, a number 4 bytes into `FChown` (Node 24.24.0) took that function's entry, and JIT
+  code calling `FChown` skipped its gate: 9 false violations in Node's tests.
+- **Fix:** V8's allowed set is the functions the module takes the address of.
+- **Why:** V8's code reaches C++ by calling functions. Of about 1.6 million references to the
+  module's code in the JIT code of Node's tests (Node 20: 1,648 processes, Node 22: 1,755) every
+  one is a function of the allowed set or the blob, and none is a label. In a native Node 26.15.1
+  and 27.0.0-alpha running eval C07's workload, neither the JIT code nor any other memory
+  outside the files' mappings holds the address of one of their 127 and 125 labels, against
+  about 3,700 functions of the allowed set found by the same search. A label reached all the
+  same would fault: no wrong transfer passes.
+- **Test:** `test_v8::test_labels_are_not_in_the_allowed_set`.
+- **Commit:** the commit "Every allowed target gets an entry; nodejs.org's builds".
 
 ## Open cases and explained residue
 
