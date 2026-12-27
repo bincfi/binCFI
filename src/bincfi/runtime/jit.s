@@ -73,6 +73,42 @@
 # The gate and its slow check (op 9 of the shadow stack hooks, rt.c -> runtime/ldso/jit.c).
 .macro BINCFI_JIT_ROUTINES
 	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# %rdi = R, %rsi = engine
+	BINCFI_SS_HOOK .Lbincfi_jit_moved, 11		# %rdi = R, %rsi = engine
+
+# The `ret` of a function during which the engine may move the JIT code that called it, and then
+# changes the function's return address to follow the code (jit/core.py Allowed.moved: V8's
+# RegExpMacroAssemblerX64::CheckStackGuardState). `call __bincfi_jit_ret; nopl; ret`, as
+# __bincfi_ret: if the top entry is not R, the loader looks at the change (op 11 ->
+# runtime/ldso/jit.c jit_moved) and updates the entry if it accepts it. __bincfi_ret then
+# checks the return as any other. No other `ret` of the module comes here.
+	.type	__bincfi_jit_ret, @function
+__bincfi_jit_ret:
+	.cfi_startproc
+	push	%rax
+	.cfi_adjust_cfa_offset 8
+	push	%rcx
+	.cfi_adjust_cfa_offset 8
+	mov	%gs:BINCFI_SS_SSP, %rax
+	mov	24(%rsp), %rcx			# R
+	cmp	(%rax), %rcx
+	je	1f
+	push	%rdi
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	mov	%rcx, %rdi
+	mov	$__bincfi_jit_engine, %esi
+	call	.Lbincfi_jit_moved
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rdi
+	.cfi_adjust_cfa_offset -8
+1:	pop	%rcx
+	.cfi_adjust_cfa_offset -8
+	pop	%rax
+	.cfi_adjust_cfa_offset -8
+	jmp	__bincfi_ret
+	.cfi_endproc
 
 # JIT code called one of its engine's allowed targets T (jit/core.py): the entry over T's
 # first bytes jumped to T's gate stub, `call __bincfi_jit_gate; nopl T; jmp T'`. 8(%rsp) = R, the

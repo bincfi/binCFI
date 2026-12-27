@@ -238,6 +238,25 @@ static void jit_gate_miss(u64 r, u64 engine) {
     gs_set(SS_ZENG, engine);
 }
 
+/* The one function of an engine module whose return address the engine changes returns to r,
+   and the top entry of the shadow stack says otherwise (runtime/jit.s __bincfi_jit_ret, op 11):
+   the engine moved the JIT code that called the function while it ran, and changed the return
+   address to follow the code (V8's NativeRegExpMacroAssembler::CheckStackGuardState). The entry
+   follows it if a gate pushed it for JIT code (its twin is the address itself, and that is in no
+   rewritten module) and r is in JIT memory of the same engine. Otherwise the entry stays and
+   the return is a violation. Whoever can change this return address gains nothing JIT code's
+   own returns, which nothing checks, do not give: it goes from code of the engine to code of
+   the engine (as jit_sigreturn). */
+static void jit_moved(u64 r, u64 engine) {
+    struct mod m;
+    u64 *top = (u64 *)gs_get(SS_SSP), *twin = (u64 *)(gs_get(SS_SSP) + gs_get(SS_TWIN)), old = *top;
+    if (*twin != old) return;
+    if (find_mod(ST(), old, &m) && (m.kind != K_JIT || m.engine != engine)) return;
+    if (!find_mod(ST(), r, &m) || m.kind != K_JIT || m.engine != engine) return;
+    *twin = r;
+    *top = r;
+}
+
 /* A signal handler changed the resume RIP to `rip`, in a zone or a static zone of module m
    (rt.c rt_sigreturn_fix): it resumes there only if the signal stopped the code of a zone of
    the same engine, dynamic or static, at `shown` (C5: V8's handler sends a WebAssembly

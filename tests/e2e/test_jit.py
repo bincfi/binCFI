@@ -45,6 +45,12 @@ __asm__(".text\n.p2align 4\n.hidden helper_tiny, helper_next\n.globl helper_tiny
         ".type helper_tiny, @function\nhelper_tiny:\n.cfi_startproc\nmov %edi, %eax\nret\n.cfi_endproc\n.size helper_tiny, .-helper_tiny\n"
         ".type helper_next, @function\nhelper_next:\n.cfi_startproc\nlea 100(%rdi), %rax\nret\n.cfi_endproc\n.size helper_next, .-helper_next\n.p2align 4\n");
 
+/* helper_move(x, slot): changes the return address at slot, 2 bytes on, as V8 does when it moved the
+   JIT code that called a function (docs/cases.md JIT-26). PCRE2 never does. */
+long helper_move(long x, long *slot);
+__asm__(".text\n.p2align 4\n.hidden helper_move\n.globl helper_move\n"
+        ".type helper_move, @function\nhelper_move:\n.cfi_startproc\naddq $2, (%rsi)\nret\n.cfi_endproc\n.size helper_move, .-helper_move\n.p2align 4\n");
+
 static unsigned char *movabs(unsigned char *c, int reg, uint64_t v) {
     *c++ = 0x48;
     *c++ = (unsigned char)(0xb8 + reg);
@@ -84,6 +90,12 @@ void *pcre2_jit_compile_8(int kind, long k, long aux) {
         *c++ = 0x50;                                   /* push %rax */
         c = movabs(c, 0, (uint64_t)helper_add);
         *c++ = 0xff; *c++ = 0xe0;                      /* jmp *%rax */
+        break;
+    case 6:                                            /* helper_move(x, its return address) */
+        *c++ = 0x48; *c++ = 0x8d; *c++ = 0x74; *c++ = 0x24; *c++ = 0xf8; /* lea -8(%rsp), %rsi */
+        c = call_rax(movabs(c, 0, (uint64_t)helper_move));
+        *c++ = 0x0f; *c++ = 0x0b;                      /* ud2: skipped by the moved return address */
+        *c++ = 0xb8; *c++ = 77; *c++ = 0; *c++ = 0; *c++ = 0; /* mov $77, %eax */
         break;
     case 5:                                            /* helper_next(helper_tiny(x)) */
         c = call_rax(movabs(c, 0, (uint64_t)helper_tiny));
@@ -222,6 +234,8 @@ int main(int argc, char **argv) {
         printf("%ld %ld\n", pcre2_jit_match_8(code, 5), pcre2_jit_match_tail_8(code, 7));
     } else if (!strcmp(mode, "tiny")) {
         printf("%ld\n", pcre2_jit_match_8(pcre2_jit_compile_8(5, 0, 0), 7));
+    } else if (!strcmp(mode, "moved")) { /* a helper's return address changed, to JIT code: a violation */
+        printf("%ld\n", pcre2_jit_match_8(pcre2_jit_compile_8(6, 0, 0), 0));
     } else if (!strcmp(mode, "nested")) {
         void *outer = pcre2_jit_compile_8(1, 0, (long)code);
         void *outer2 = pcre2_jit_compile_8(1, 0, (long)outer);
@@ -350,7 +364,7 @@ def run(cfi_runtime, prog, *args):
 def test_stand_ins_are_engines(progs):
     from bincfi.analysis.module import analyze
 
-    for soname, engine, entries, sites in (("libpcre2-8.so.0", "pcre2", 7, 2), ("libpython3.12.so.1.0", "cpython-perf", 1, 1)):
+    for soname, engine, entries, sites in (("libpcre2-8.so.0", "pcre2", 8, 2), ("libpython3.12.so.1.0", "cpython-perf", 1, 1)):
         jm, report = jit.identify(analyze(ElfImage.from_path(progs["dir"] / soname)))
         assert jm is not None and jm.engine.name == engine and len(jm.entries) == entries, report
         assert len(jm.requesters) == sites and len(jm.islands) == (engine == "pcre2"), report
@@ -460,6 +474,8 @@ def test_zones_are_bounded(cfi_runtime, progs):
         ("forged", b"CFI violation: JIT call (return address outside its engine's JIT code)"),
         # a handler resumes in JIT code
         ("sigreturn", b"CFI violation: rt_sigreturn into JIT code"),
+        # a helper's return address changed, to the same zone: only V8 moves its code (JIT-26)
+        ("moved", b"CFI violation: ret (return address changed; shadow stack)"),
     ],
 )
 @needs_gcc

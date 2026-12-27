@@ -216,6 +216,7 @@ static u64 jit_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
 static int jit_exec_request(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, i64 a5, i64 a6, u64 site, i64 *r);
 static int zone_cut(struct mod *m, u64 lo, u64 hi, struct mod *right);
 static void jit_gate_miss(u64 r, u64 engine);
+static void jit_moved(u64 r, u64 engine);
 static void jit_sigreturn(const struct mod *m, u64 rip, u64 shown);
 static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi);
 static u64 jit_static_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
@@ -2123,6 +2124,9 @@ HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
         break;
     case 9: /* a JIT gate's slow check (runtime/jit.s) */
         jit_gate_miss(a1, a2);
+        break;
+    case 11: /* a return address its engine may change (runtime/jit.s) */
+        jit_moved(a1, a2);
         break;
     case 10: /* D7: a stack switch; sp[0] = the value loaded, 128 bytes of red zone above */
         ss_stack((u64)sp + 136, sp[0]);

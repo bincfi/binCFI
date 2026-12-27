@@ -21,7 +21,7 @@ at 1.
 | 1 | `sys` | hooked `syscall` sites (the site table, `rt_syscall`), clone-family stubs and the child's first handler, translated rseq descriptors | copies with system-call sites or rseq (libc, ld.so, a few others) |
 | 2 | `hooks` | M5d's hooks: glibc's and libgcc's anchors (setjmp/longjmp, contexts, vfork, cancellation, eh_return), stack switches (cases.md SS-14), the landing-pad table | glibc, libgcc_s, C++ modules with landing pads, coroutine code |
 | 3 | `ffi` | libffi's closures (header field 84, flags 8 and 64, `MAP_FFI`) | libffi |
-| 4 | `jit` | JIT engines: the engine id and the opt-in word (header 144, 148), the JIT record, gates, the engine dispatchers (link page 40, 88), `runtime/jit.s` | engine modules (PCRE2, libpython, PHP and its extensions, libnode and `node`), programs opted in with `bincfi jit enable` |
+| 4 | `jit` | JIT engines: the engine id and the opt-in word (header 144, 148), the JIT record, gates, the engine dispatchers (link page 40, 88), `runtime/jit.s` and the loader operations it calls | engine modules (PCRE2, libpython, PHP and its extensions, libnode and `node`), programs opted in with `bincfi jit enable` |
 | 5–7 | reserved | 0 until a new interface needs one | none |
 
 The rewriter sets each byte from what it emitted (rewrite/emit.py `_abi_line`): `sys` if it
@@ -110,3 +110,4 @@ bincfi prewarm PROGRAM...       # remakes the copies whose interfaces changed (-
 | Date | Format / field | Version (MIN-CUR) | Kind | Why |
 |---|---|---|---|---|
 | 2026-12-26 | format 12, every field | 1-1 | new | the interface vector replaces "same format" as the rule; the JIT record of 28 bytes (static zones, cases.md JIT-17/18) and everything before it are version 1 |
+| 2026-12-26 | `jit` | 1-2 | additive | V8's copy asks the loader about the changed return address of one function (shadow stack op 11, cases.md JIT-26); copies of version 1 never ask, and report the violation as before |

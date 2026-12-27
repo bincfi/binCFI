@@ -52,7 +52,8 @@ FIELDS = (
           "handler, translated rseq descriptors"),
     Field("hooks", 2, 1, 1, "M5d's hooks: glibc's and libgcc's anchors, stack switches, the landing-pad table"),
     Field("ffi", 3, 1, 1, "libffi's closures"),
-    Field("jit", 4, 1, 1, "JIT engines: engine id, opt-in word, the JIT record, gates, the engine dispatchers"),
+    Field("jit", 4, 2, 1, "JIT engines: engine id, opt-in word, the JIT record, gates, the engine dispatchers, the engine "
+          "modules' shadow-stack hooks"),
 )
 BY_NAME = {f.name: f for f in FIELDS}
 assert sorted(f.byte for f in FIELDS) == list(range(len(FIELDS))) and len(FIELDS) <= SIZE

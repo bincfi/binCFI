@@ -62,6 +62,9 @@ class Allowed:
     functions: tuple[int, ...]  # members of A that JIT code calls (FDE starts): entries with a gate
     labels: tuple[int, ...] = ()  # members of A that JIT code jumps to (inside a function)
     zones: tuple[tuple[int, int], ...] = ()  # static zones: ranges of original code that run natively (C2)
+    # `ret`s of the functions during which the engine may move the JIT code that called them, and
+    # then changes their return address (docs/cases.md JIT-26). Every other return is strict.
+    moved: tuple[int, ...] = ()
 
 
 # An engine's facts: (the module's analysis, its requests of executable memory) -> Allowed;
@@ -92,6 +95,7 @@ class JitModule:
     native: tuple[int, ...] = ()  # members of A that are a lone `ret`, run natively
     zones: tuple[tuple[int, int], ...] = ()  # static zones [lo, hi): original code run natively in opted-in processes
     islands: tuple[tuple[int, int], ...] = ()  # (T, I): entry T is a 2-byte jmp to I, which holds its jmp rel32
+    moved: tuple[int, ...] = ()  # `ret`s whose return address the engine may change (Allowed.moved)
 
     @property
     def opened(self) -> tuple[int, ...]:
