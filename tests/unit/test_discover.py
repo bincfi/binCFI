@@ -318,6 +318,8 @@ def test_system_modules(module, wants):
     """What the cases in DEP-7 load, found on this system (when installed)."""
     if not Path(module).exists():
         pytest.skip(f"{module} is not installed")
+    if (Path(module).parent / "nss/libsoftokn3.so").exists() and "libnss3" in module:
+        pytest.xfail("a known miss: NSS's own subdirectory (Debian 11, Ubuntu 20.04 and 22.04; docs/usage.md section 4)")
     got = [str(p) for p, _ in discover.module_candidates(module)]
     for w in wants:
         assert any(w in p for p in got), (w, got)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -403,15 +404,19 @@ def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
 
 def test_rewrite_memory():
     """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE), and
-    not far above. Measured on Ubuntu 24.04; another version of a library is about as large."""
+    not far above. The peaks are of Ubuntu 24.04's files: another release's differ in size, and
+    their estimates with them."""
     from bincfi import deploy
 
+    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
+    system = platform.freedesktop_os_release()
+    if (system["ID"], system.get("VERSION_ID")) != ("ubuntu", "24.04"):
+        pytest.skip("the peaks were measured on Ubuntu 24.04's files")
     libs = Path("/usr/lib/x86_64-linux-gnu")
     measured = {libs / "libc.so.6": 0.48e9, libs / "libstdc++.so.6": 0.41e9, libs / "libcrypto.so.3": 0.96e9,
                 libs / "libicudata.so.74": 0.18e9, Path("/usr/bin/python3.12"): 0.91e9, Path("/usr/bin/gdb"): 1.7e9}
     got = {p.name: deploy.rewrite_memory(p) / peak for p, peak in measured.items() if p.exists()}
     assert "libc.so.6" in got and all(1.02 < r < 1.5 for r in got.values()), got
-    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
 
 
 def test_code_size_leaves_out_read_only_data(tmp_path):

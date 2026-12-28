@@ -236,7 +236,8 @@ If you leave it out, or stop there with Ctrl+C, `as` and `objdump` still work: t
 **What prewarm still misses:**
 
 - library names that come only from configuration files or the user (Python modules a script imports beyond the `python3` manifest, plugins listed in a configuration file outside the plugin directory);
-- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`).
+- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`);
+- NSS's `libsoftokn3.so` and `libfreeblpriv3.so` on Debian 11 and Ubuntu 20.04 and 22.04, which keep them in a directory of their own. For a program that uses NSS there (`pdfsig`, for one), add `/usr/lib/x86_64-linux-gnu/nss/*.so` to the command.
 
 Such a program runs unprotected with a warning, in every mode. Such a library stops the program in `deny` mode, and crashes it in the others.
 
