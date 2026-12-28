@@ -120,8 +120,9 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
     # rather than at run time.
     try:
         missing = [e for e in deploy.audit(Path(args.elf), root)[1:] if e.status != "instrumented"]
-    except (OSError, ValueError):
-        missing = []
+    except (OSError, UnsupportedBinary, ValueError) as exc:
+        print(f"bincfi: note: could not check that the store has the modules it needs: {exc}", file=sys.stderr)
+        return 0
     if missing:
         names = ", ".join(e.name for e in missing[:6]) + (", ..." if len(missing) > 6 else "")
         print(
@@ -316,6 +317,7 @@ def cmd_install_loader(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     from bincfi import deploy
+    from bincfi.elf import UnsupportedBinary
 
     root = store_root(args)
     program = program_path(args.program)
@@ -325,7 +327,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     runs = deploy.script_programs(program)
     if runs:
         print(f"{program}: a script, run by {' and '.join(map(str, runs))}")
-    entries = [e for prog in runs or [program] for e in deploy.audit(prog, root)]
+    try:
+        entries = [e for prog in runs or [program] for e in deploy.audit(prog, root)]
+    except (OSError, UnsupportedBinary, ValueError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return 2
     width = max(len(e.name) for e in entries)
     for e in entries:
         note = f"  ({e.note})" if e.note else ""

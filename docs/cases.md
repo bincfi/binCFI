@@ -2559,6 +2559,51 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   executable segment; `rewrite --exclude`; a failed library named.
 - **Commit:** (this change).
 
+### DEP-13 A program named from its own directory was taken to need nothing
+- **Where:** any program, from the directory it is in: `cd /usr/bin; bincfi rewrite redis-cli -o
+  r.cfi --prewarm`, or `bincfi prewarm ./demo` (Python's Path drops the `./`). The usual way to
+  name a program one has just built. Issue #30.
+- **Symptom:** none from the command. The copy then crashes at its first call into a library that
+  is not in the store, or in deny mode stops with "not instrumented".
+- **Shape:** the system's loader looks for a name without a slash on the library path, not in the
+  current directory: "cannot open shared object file", exit 127. `dependencies` read only its
+  output, which was empty, and took that for "needs nothing". `audit` and the note after `rewrite`
+  ask the same function, so they were silent too.
+- **Fix:**
+  - `dependencies` gives the loader the program's whole path.
+  - A loader that fails is an error (`TraceError`), not an empty answer. `prewarm` and
+    `rewrite --prewarm` list the program as failed and exit 1; a module discovery found is listed,
+    and the command succeeds as for its other failures; `audit` exits 2; `rewrite` says that it
+    could not check. A static program needs nothing, though the loader crashes on one that is not
+    PIE (glibc 2.32 and later, and RHEL 8's 2.28).
+  - The name of a built-in manifest means that manifest, even where a file has the name.
+    `read_manifest` preferred a file: /usr/bin has a `python3` and a `perl`, so from there
+    `bincfi prewarm gdb` stopped with a UnicodeDecodeError. `--manifest ./perl` is the file.
+- **Measured** (2026-12-28): the loader's trace of about 38,000 programs and libraries in 30 roots
+  and 3,262 on the host fails for one, a static program (Ubuntu 26.04's `pebble`). From /usr/bin,
+  gdb, python3.12, perl and curl get the same modules by `NAME`, `./NAME` and the whole path.
+- **Test:** `test_deploy.py`: `test_a_program_named_without_its_directory`,
+  `test_a_failed_trace_is_not_an_empty_one`, `test_read_manifest`.
+- **Commit:** (this change).
+
+### DEP-14 Preloaded libraries were left out
+- **Where:** a program that runs with `LD_PRELOAD` or `/etc/ld.so.preload`: monitoring agents,
+  jemalloc or tcmalloc, libfaketime. Issue #29. Also a library linked by its path (no soname, so
+  DT_NEEDED holds `/opt/x/libfoo.so`), and one in a directory with a space in its name.
+- **Symptom:** prewarm succeeds; in deny mode every process of the program stops at start-up with
+  "not instrumented" and the library's path.
+- **Shape:** the loader's trace has `NAME => PATH (0x...)` for a library it searched for, and only
+  `PATH (0x...)` for one it was given by path. `dependencies` read the first form, up to a space.
+- **Fix:** it reads both (`deploy.TRACED`). A relative path is taken from the current directory.
+  The loader itself, which the trace lists in the second form, is left out by its real path.
+- **Why the environment decides:** nothing in the program names a preloaded library. usage.md says
+  to run prewarm with the `LD_PRELOAD` the program will have; `/etc/ld.so.preload` applies as is.
+- **Measured** (2026-12-28): glibc 2.17 to 2.44 print both kinds of preload in the second form
+  (30 roots). For 1,674 programs and libraries of Ubuntu 24.04 the answer is the same as before.
+- **Test:** `test_deploy.py`: `test_libraries_loaded_by_path` (stops in deny mode without the
+  library's copy, runs with it).
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`
