@@ -24,9 +24,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mingwayzhang/binCFI"
-Repository = "https://github.com/mingwayzhang/binCFI"
-Documentation = "https://github.com/mingwayzhang/binCFI/blob/main/docs/usage.md"
+Homepage = "https://github.com/bincfi/binCFI"
+Repository = "https://github.com/bincfi/binCFI"
+Documentation = "https://github.com/bincfi/binCFI/blob/main/docs/usage.md"
 
 [project.scripts]
 bincfi = "bincfi.cli:main"
