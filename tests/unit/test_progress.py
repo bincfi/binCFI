@@ -221,6 +221,60 @@ def test_jobs_follow_the_memory_estimates(monkeypatch, tmp_path):
     assert max(got["m0"], got["m1"]) == 2 and got["m2"] == got["m3"] == 1, got
 
 
+def _most_at_once(tmp_path, names: list[str], jobs: int) -> int:
+    spans = []
+    work = [[deploy.PrewarmEntry(n, tmp_path / n, "rewritten")] for n in names]
+    deploy._put_parallel(tmp_path, work, {}, jobs, lambda g, r: spans.append(tuple(map(float, r[2].split()))))
+    return max(sum(a <= start < b for a, b in spans) for start, _ in spans)
+
+
+def test_the_parents_memory_is_not_a_rewrites(monkeypatch, tmp_path):
+    """A forked rewrite has all of its parent's pages from the start, which are not memory it has
+    taken: counted as such, nothing seemed to be still to come for any module smaller than
+    the parent, and all of them started (PR #24 review). Real processes, 100 MB each to come."""
+    ballast = bytearray(b"x") * (150 << 20)
+
+    def fake_put(root, path, options):
+        start = time.monotonic()
+        time.sleep(0.8)
+        return path, 0.0, f"{start} {time.monotonic()}"
+
+    monkeypatch.setattr(deploy, "available_memory", lambda: 300 << 20)
+    monkeypatch.setattr(deploy, "rewrite_memory", lambda p: 100 << 20)
+    monkeypatch.setattr(deploy, "_put", fake_put)
+    monkeypatch.setattr(deploy, "TICK", 0.05)
+    assert _most_at_once(tmp_path, ["a", "b", "c", "d"], 4) == 2  # 85% of 300
+    assert len(ballast) > 0
+
+
+def test_waiting_modules_cost_nothing(monkeypatch, tmp_path):
+    """While hundreds of modules wait for memory, the scheduler looks at it a few times a second,
+    not once for each of them at every message of a rewrite (PR #24 review: a full core)."""
+    looks = []
+
+    def fake_put(root, path, options):
+        end = time.monotonic() + (1.5 if path.name.startswith("big") else 0)
+        while time.monotonic() < end:
+            options["stage"]("analyzing", 0.5)
+            time.sleep(0.01)
+        return path, 0.0, ""
+
+    monkeypatch.setattr(deploy, "STAGE_EVERY", 0.02)
+    monkeypatch.setattr(deploy, "available_memory", lambda: looks.append(0) or 500)
+    monkeypatch.setattr(deploy, "resident", lambda pid: 0)
+    monkeypatch.setattr(deploy, "rewrite_memory", lambda p: 100 if p.name.startswith("big") else 50)
+    monkeypatch.setattr(deploy, "_put", fake_put)
+    at_big = []
+
+    def finish(group, result):
+        if group[0].name.startswith("big"):
+            at_big.append(len(looks))
+
+    names = ["big1", "big2", "big3", "big4", *(f"s{i}" for i in range(100))]
+    deploy._put_parallel(tmp_path, [[deploy.PrewarmEntry(n, tmp_path / n, "rewritten")] for n in names], {}, 8, finish)
+    assert len(at_big) == 4 and at_big[0] <= 12, at_big
+
+
 def test_a_rewrite_reports_its_stages(tmp_path):
     lib = system_lib("libm.so.6")
     seen: list[tuple[str, float]] = []

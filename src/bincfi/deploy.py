@@ -5,6 +5,7 @@ and filling the store ahead of time (docs/design.md, "Deployment").
 
 from __future__ import annotations
 
+import bisect
 import ctypes
 import glob
 import os
@@ -378,7 +379,7 @@ REWRITE_PER_CODE_BYTE = 300
 # several minutes (libjvm 2, node 20 with 28 MB 4, libLLVM 8 to 13).
 LARGE_CODE = 10_000_000
 VERY_LARGE_CODE = 20_000_000
-# The share of the memory available at the start that rewrites may use together.
+# The share of the available memory that rewrites may take together.
 REWRITE_BUDGET = 0.85
 STAGE_EVERY = 0.25  # seconds between two reports of a rewrite within one stage
 PR_SET_PDEATHSIG = 1
@@ -683,7 +684,7 @@ def available_memory() -> int:
 
 
 def resident(pid: int) -> int:
-    """The memory process `pid` has now, or 0 if it is gone."""
+    """The memory process `pid` has now, pages it shares with others included, or 0 if it is gone."""
     try:
         return int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
@@ -747,10 +748,18 @@ class _Running:
     process: object
     reader: object
     estimate: int  # peak memory
+    inherited: int  # this process's memory at the fork: the child's too, until it writes to it
     group: list[PrewarmEntry]
     started: float
     open: bool = True
     result: tuple[Path | None, float, str] | None = None
+
+    def to_come(self) -> int:
+        """The memory it may still take from what is available now. Not `estimate - resident`:
+        a new child has all of this process's pages, and those were gone before. (statm's
+        "shared" leaves such pages out; smaps_rollup is exact, but walks every page: 13 ms for
+        2 GB. A page the child has copied counts as still to come: too much, never too little.)"""
+        return max(0, self.estimate - max(0, resident(self.process.pid) - self.inherited))
 
     def receive(self, stage: Callable[[str, float], None]) -> None:
         """Take what the process has sent."""
@@ -778,53 +787,64 @@ def _put_parallel(
     within a memory budget: a module starts when its estimated peak (rewrite_memory) fits
     beside those running, largest first. One larger than the whole budget runs alone, after all
     the others: they are in the store within a minute or so, and stopping then loses only the
-    large one (DEP-12). The budget is REWRITE_BUDGET of the memory available, read again before
-    each start, since other programs' use changes during a run (`budget`: a fixed one). A
-    process killed (the OOM killer) fails its module only. Ctrl+C stops them all and raises
-    PrewarmStopped."""
+    large one (DEP-12). The budget is REWRITE_BUDGET of the memory available (`budget`: a
+    fixed one), read again when a rewrite ends and every TICK, since other programs' use changes
+    during a run. A process killed (the OOM killer) fails its module only. Ctrl+C stops them all
+    and raises PrewarmStopped."""
     import multiprocessing
     from multiprocessing.connection import wait
 
     ctx = multiprocessing.get_context("fork")
     whole = budget if budget is not None else available_memory() * REWRITE_BUDGET
     sized = sorted(((rewrite_memory(g[0].path), g) for g in work), key=lambda t: -t[0])
-    queue = [(estimate, False, g) for estimate, g in sized if estimate <= whole]
-    queue += [(estimate, True, g) for estimate, g in reversed(sized) if estimate > whole]
-    display.plan([(rewrite_weight(g[0].path), alone) for _, alone, g in queue])
+    together = [(estimate, g) for estimate, g in sized if estimate <= whole]  # largest first
+    alone = [(estimate, g) for estimate, g in reversed(sized) if estimate > whole]  # largest last
+    display.plan([(rewrite_weight(g[0].path), q is alone) for q in (together, alone) for _, g in q])
     running: dict[int, _Running] = {}  # by the process's sentinel
     done = 0
 
-    def fits(estimate: int, alone: bool) -> bool:
-        if not running or alone:
-            return not running
+    def room() -> float:
+        """The memory for more rewrites beside those running."""
         if budget is not None:
-            return sum(r.estimate for r in running.values()) + estimate <= budget
-        to_come = sum(max(0, r.estimate - resident(r.process.pid)) for r in running.values())
-        return to_come + estimate <= available_memory() * REWRITE_BUDGET
+            return budget - sum(r.estimate for r in running.values())
+        return available_memory() * REWRITE_BUDGET - sum(r.to_come() for r in running.values())
 
-    def start(estimate: int, alone: bool, group: list[PrewarmEntry]) -> None:
+    def start_what_fits() -> None:
+        if not running:  # one runs whatever the memory
+            queue = together or alone
+            start(*queue.pop(0), by_itself=queue is alone)
+        if len(running) >= jobs or not together:
+            return
+        left = room()  # read once: hundreds may be waiting
+        while together and len(running) < jobs:
+            i = bisect.bisect_left(together, -left, key=lambda t: -t[0])  # the largest that fits
+            if i == len(together):
+                return
+            left -= together[i][0]
+            start(*together.pop(i))
+
+    def start(estimate: int, group: list[PrewarmEntry], by_itself: bool = False) -> None:
         path = group[0].path
         if not display.quiet and (notice := large_notice(path, group[0].name, group[0].found)):
             display.print(notice)
         reader, writer = ctx.Pipe(duplex=False)
+        inherited = resident(os.getpid())
         proc = ctx.Process(target=_put_child, args=(writer, root, path, options, os.getpid()), daemon=True)
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)  # until the child handles them
         try:
             proc.start()
-            running[proc.sentinel] = _Running(proc, reader, estimate, group, time.monotonic())
+            running[proc.sentinel] = _Running(proc, reader, estimate, inherited, group, time.monotonic())
         finally:
             signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         writer.close()
-        display.begin(proc.sentinel, path.name, rewrite_weight(path), alone)
+        display.begin(proc.sentinel, path.name, rewrite_weight(path), by_itself)
 
     try:
-        while queue or running:
-            i = 0
-            while len(running) < jobs and i < len(queue):
-                if fits(*queue[i][:2]):
-                    start(*queue.pop(i))
-                else:
-                    i += 1
+        look = 0.0  # when to look for room again: not at every message
+        while together or alone or running:
+            if (together or alone) and time.monotonic() >= look:
+                start_what_fits()
+                look = time.monotonic() + TICK
             ready = wait([*running, *(r.reader for r in running.values() if r.open)], timeout=TICK)
             for sentinel, r in list(running.items()):
                 r.receive(lambda name, share: display.stage(sentinel, name, share))
@@ -839,6 +859,7 @@ def _put_parallel(
                     r.result = None, time.monotonic() - r.started, why
                 r.reader.close()
                 del running[sentinel]
+                look = 0.0
                 display.end(sentinel)
                 done += r.result[0] is not None
                 finish(r.group, r.result)

@@ -2465,6 +2465,11 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
     own sends them through the pipe that returns its result.
   - `_put_parallel` alone decides by memory: at most 8 jobs, each started when its estimate fits
     the memory free at that moment. A single job goes the same way.
+    - What a running rewrite may still take is its estimate less what it has taken itself: a
+      forked process has all of its parent's pages from the start (83 MB for `as`, 1 MB of them its
+      own), and counting those as taken let too many start.
+    - Memory is read when a rewrite ends and every half second, once for all that wait, not for
+      each of them at every message (20 to 40% of a core with 700 waiting; now under 1%).
   - Only the parent acts on Ctrl+C; it ends the rewrites with SIGTERM, which unwinds as an
     exception, as do SIGHUP and the parent's death (`PR_SET_PDEATHSIG`).
   - Discovery's string scan is linear: its regular expression was quadratic in the length of a
@@ -2474,7 +2479,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_progress.py`: on a pseudo-terminal, no silence of 2 s while one module is
   rewritten, in the command's own process and in another; the bar, the time left, plain lines off
   a terminal; Ctrl+C, a closed terminal and a killed parent leave no process and no unfinished
-  file; jobs under low memory. The scan gives the same strings on the 781 modules of `as`'s set.
+  file; jobs under low memory, with a large parent, and with a hundred modules waiting. The scan gives the same strings on the 781 modules of `as`'s set.
 - **Commit:** (this change).
 
 ### DEP-10 Every prewarm scanned every module again
