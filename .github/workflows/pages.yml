@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# The website (bincfi.dev): docs/*.md built with MkDocs (mkdocs.yml) and published to
+# GitHub Pages on every push to main that touches it. Pull requests build it only, with
+# --strict, so a broken link or anchor fails the check. The repository's Pages source must
+# be "GitHub Actions" (Settings -> Pages); the custom domain is set there, not in a file.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
+  pull_request:
+    paths: [docs/**, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: "Build the site (strict: broken links and anchors fail)"
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: uv run --locked --only-group docs mkdocs build --strict -d site
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
