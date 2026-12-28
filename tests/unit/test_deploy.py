@@ -970,7 +970,8 @@ def test_jit_enable_remakes_a_copy_made_before_its_engine(tmp_path, capsys):
     assert "made again (" not in capsys.readouterr().out  # this binCFI made it: kept
     copy.write_bytes(bytes(data).replace(abi.made_by().encode(), b"binCFI 0000000000000000"))
     assert main(argv) == 0
-    assert f"store copy of {pcre2}: made again" in capsys.readouterr().out
+    loaded = dict(deploy.dependencies(grep))["libpcre2-8.so.0"]  # the loader's name for it: in /usr/lib on Ubuntu 26.04
+    assert f"store copy of {loaded}: made again" in capsys.readouterr().out
     assert RewrittenModule.from_path(copy).header_u32(HEADER_JIT) != 0
 
 
