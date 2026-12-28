@@ -491,6 +491,18 @@ def test_rewrite_names_a_loader_of_another_bincfi(built, cfi_runtime, tmp_path, 
     assert f"note: the binCFI loader {cfi_runtime.short_loader} was made by" in err and "install-loader" in err, err
 
 
+def test_rewrite_names_what_it_could_not_prewarm(prog_with_lib, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """A library discovery found and that failed (libLLVM out of memory, after minutes) is named:
+    the command succeeds, since the program may never load it, but not without a word."""
+    lib = prog_with_lib["lib"]
+    entries = [deploy.PrewarmEntry("lib.so", lib, "failed", error="killed by signal 9 (out of memory?)", found="a string")]
+    monkeypatch.setattr(deploy, "prewarm", lambda *a, **k: entries)
+    cmd = ["rewrite", str(prog_with_lib["uses_lib"]), "-o", str(tmp_path / "copy"), "--prewarm", "--store", str(tmp_path / "s")]
+    assert main(cmd) == 0
+    err = capsys.readouterr().err
+    assert f"failed: {lib} killed by signal 9 (out of memory?)" in err and "fails if it loads" in err, err
+
+
 def test_rewrite_exclude(prog_with_lib, cfi_runtime, tmp_path):
     """`bincfi rewrite --prewarm` takes --exclude, as `prewarm` does (DEP-12)."""
     root = tmp_path / "store"

@@ -103,8 +103,9 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         finally:
             display.close()
         failed = [e for e in entries if not e.ok and not e.found]
-        for e in failed:
-            print(f"bincfi: {e.status}: {e.path or e.name} {e.error}".rstrip(), file=sys.stderr)
+        for e in (e for e in entries if not e.ok):
+            why = "" if not e.found else f" (found by discovery: {args.elf} fails if it loads it)"
+            print(f"bincfi: {e.status}: {e.path or e.name} {e.error}".rstrip() + why, file=sys.stderr)
         if not args.quiet:
             done = sum(e.status == "rewritten" for e in entries)
             took = duration(time.monotonic() - start)

@@ -228,11 +228,14 @@ def test_what_was_read_is_remembered(tree, tmp_path, monkeypatch):
     assert os.path.realpath(tree["deep"]) not in discovered("main") and seen == ["plug1.so"]
 
 
-@pytest.mark.parametrize("damage", ["", "{", "[]", '{"version": 0, "modules": {}}', '{"version": 1, "modules": {"X": [1, 2]}}'])
+@pytest.mark.parametrize("damage", [
+    "", "{", "[]", '{"version": 0, "modules": {}}', '{"version": V}', '{"version": V, "modules": [1]}',
+    '{"version": V, "modules": null}', '{"version": V, "modules": {"X": [1, 2]}}', '{"version": V, "modules": {"X": 5}}',
+])
 def test_a_damaged_memory_is_made_again(tree, tmp_path, damage):
     real = os.path.realpath(tree["main"])
     where = tmp_path / "discovery.json"
-    where.write_text(damage.replace("X", real))
+    where.write_text(damage.replace("X", real).replace("V", str(discover.Memory.VERSION)))
     memory = discover.Memory(where)
     assert "libbyname.so" in memory.facts(real).strings
     memory.save()

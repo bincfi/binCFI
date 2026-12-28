@@ -2543,7 +2543,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - A module larger than the whole memory budget runs alone after all the others, the largest last.
   - `large_notice`: before a module with more than 10 MB of code starts, a line gives its name, why
     it was taken, its memory and time, and, if discovery brought it in, the `--exclude` that leaves
-    it out and what that breaks. A dry run gives the cost too. `rewrite --prewarm` takes `--exclude`.
+    it out and what that breaks. A dry run gives the cost too. `rewrite --prewarm` takes `--exclude`,
+    and names a library that discovery found and that failed (it said nothing and succeeded).
   - `code_size` adds up the executable sections, which are what the rewriter decodes;
     `rewrite_memory` is 48 MB + 5 bytes per byte of the file + 300 per byte of code.
 - **Why:** nothing is skipped (user, 2026-12-27): without libLLVM `nm` and `ar` stop (deny) or
@@ -2555,7 +2556,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   on the screen. `as`, `nm`, `ar` and `objdump` then give the originals' output in warn and deny mode.
 - **Test:** `test_deploy.py`: large modules last and alone, the notices, none when quiet, largest
   first when there is room; the estimates against six measured peaks; read-only data in an
-  executable segment; `rewrite --exclude`.
+  executable segment; `rewrite --exclude`; a failed library named.
 - **Commit:** (this change).
 
 ## Toolchains and distributions (M5e)

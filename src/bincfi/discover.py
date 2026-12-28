@@ -365,7 +365,8 @@ class Memory:
     def _load(self) -> dict[str, list]:
         try:
             data = json.loads(self.path.read_text()) if self.path is not None else {}
-            return data["modules"] if data and data["version"] == self.VERSION else {}
+            known = data["modules"] if data and data["version"] == self.VERSION else {}
+            return known if isinstance(known, dict) else {}
         except (OSError, ValueError, KeyError, TypeError):
             return {}
 
