@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# The website (bincfi.dev): docs/*.md built by MkDocs with the Material theme.
+# Built and published by .github/workflows/pages.yml; locally:
+#   uv run --group docs mkdocs serve        (or: mkdocs build --strict)
+site_name: binCFI
+site_description: Control-flow integrity for x86-64 Linux binaries, by static binary rewriting
+site_url: https://bincfi.dev/
+repo_url: https://github.com/bincfi/binCFI
+repo_name: bincfi/binCFI
+edit_uri: edit/main/docs/
+copyright: binCFI contributors, BSD 2-Clause (runtime 0BSD)
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  features:
+    - navigation.instant
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+nav:
+  - Home: index.md
+  - User guide: usage.md
+  - JIT engines: jit-status.md
+  - Compatibility: compat.md
+  - System calls: syscalls.md
+  - Interface versions: abi.md
+  - Design: design.md
+  - Exceptional cases: cases.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+validation:
+  links:
+    not_found: warn
+    anchors: warn

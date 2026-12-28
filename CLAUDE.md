@@ -98,7 +98,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 
 ## Common Commands
 
-CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 35 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`, the pairing tracer, and the default suite inside the tier-1 distribution roots with the manylinux2014 corpus; tier 2 on demand through the `roots` input). Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
+CI (GitHub Actions, `.github/workflows/`) runs these commands: `ci.yml` on every push to main and every PR (lint; the default suite with the corpus built, libc6-dbg, coreutils debug files and the loader installed; 15 app scenarios selected with `BINCFI_APPS`, 8 of them C++), `extended.yml` weekly and on demand (all 35 app scenarios, `scripts/coreutils_check.py`, `scripts/libstdcxx_check.py --launch both`, the pairing tracer, and the default suite inside the tier-1 distribution roots with the manylinux2014 corpus; tier 2 on demand through the `roots` input); `pages.yml` builds the website (mkdocs.yml, docs/*.md) with `--strict` on PRs that touch it and publishes it to GitHub Pages from main. Keep the workflows in step when a command, a test prerequisite or an app scenario's package changes.
 
 ```bash
 uv sync                          # install/refresh the virtualenv (.venv)
@@ -107,6 +107,7 @@ uv run pytest --apps tests/apps  # opt-in app suite: real programs whole-process
 BINCFI_APPS=bash,gdb uv run pytest --apps tests/apps   # only some scenarios (SCENARIOS in tests/apps/conftest.py)
 uv run pytest --pairing tests/pairing   # opt-in: calls and returns pair (single-steps programs, ~1 min)
 uv run ruff check                # lint: pyflakes + E4/E7/E9 only ([tool.ruff] in pyproject.toml); the CI lint job also checks SPDX lines
+uv run --group docs mkdocs serve  # the website (bincfi.dev) at http://127.0.0.1:8000; `mkdocs build --strict` as pages.yml does; docs/index.md is its home page
 make -C tests/corpus -j          # build the test corpus (needs gcc, g++, clang)
 make -C tests/corpus CONFIGS=gcc-pie-O2   # one configuration only
 uv run bincfi --help             # the CLI
