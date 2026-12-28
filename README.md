@@ -2,7 +2,7 @@
 
 # binCFI
 
-[![CI](https://github.com/mingwayzhang/binCFI/actions/workflows/ci.yml/badge.svg)](https://github.com/mingwayzhang/binCFI/actions/workflows/ci.yml)
+[![CI](https://github.com/bincfi/binCFI/actions/workflows/ci.yml/badge.svg)](https://github.com/bincfi/binCFI/actions/workflows/ci.yml)
 
 Control-flow integrity (CFI) for **x86-64 ELF** binaries, PIE and non-PIE, added by
 **static binary rewriting**. No source code or debug information is needed.
