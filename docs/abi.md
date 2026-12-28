@@ -91,7 +91,7 @@ directory is named after it (`f12`), and every field restarts at 1.
 Every rewritten file also carries, in a section that is not loaded (`.bincfi.made`), a hash
 of the binCFI code that made it (`abi.made_by`: the package's `.py`, `.s`, `.c` and `.h`
 files, committed or not). It is never checked when a program runs. `prewarm --refresh` uses
-it, `bincfi audit` and `prewarm` use the loader's to say when the installed loader was made by
+it, `bincfi audit`, `prewarm` and `rewrite` use the loader's to say when the installed loader was made by
 another binCFI, and `bincfi jit enable` remakes an engine module's copy that is not an engine
 copy and that another binCFI made (made before its engine was supported).
 

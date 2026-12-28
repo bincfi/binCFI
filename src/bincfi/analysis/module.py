@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from bincfi.analysis.eh import EhInfo
@@ -66,13 +67,18 @@ def strong_anchors(image: ElfImage, eh: EhInfo) -> set[int]:
     return {a for a in out if image.in_code(a)}
 
 
-def analyze(image: ElfImage, extra_anchors: frozenset[int] = frozenset()) -> Analysis:
-    """`extra_anchors`: case code found through a table in a gap (JT-14), from a first pass."""
+def analyze(
+    image: ElfImage, extra_anchors: frozenset[int] = frozenset(), report: Callable[[float], None] | None = None
+) -> Analysis:
+    """`extra_anchors`: case code found through a table in a gap (JT-14), from a first pass.
+    `report` is told the share of the analysis done (progress.py)."""
+    tell = report or (lambda share: None)
     t0 = time.monotonic()
     eh = EhInfo(image)
     anchors = strong_anchors(image, eh) | extra_anchors
     reloc_ptrs = relocation_code_pointers(image)
-    dis = disassemble(image, anchors, reloc_ptrs)
+    tell(0.08)  # the shares are measured (libc, libstdc++, libcrypto): decoding is most of it
+    dis = disassemble(image, anchors, reloc_ptrs, lambda share: tell(0.08 + 0.8 * share))
 
     targets = Targets()
     exported = [*image.exported_functions, *image.canonical_plt_entries]
@@ -85,6 +91,7 @@ def analyze(image: ElfImage, extra_anchors: frozenset[int] = frozenset()) -> Ana
 
     branches = classify_branches(image, dis)
     ij_sites = [i for i in dis if branches.get(i.addr) is BranchKind.IJ]
+    tell(0.91)
 
     call_targets = {i.target for i in dis if i.flow is Flow.CALL and i.target is not None}
     # New code pointers make more code reachable, which may hold more `lea`s and tables.
@@ -118,12 +125,13 @@ def analyze(image: ElfImage, extra_anchors: frozenset[int] = frozenset()) -> Ana
         tables += new_tables
         targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
 
+    tell(0.96)
     if not extra_anchors:
         resolved = {jt.site for jt in tables}
         left = [i for i in ij_sites if i.addr in reachable and i.addr not in resolved]
         more = gap_table_targets(image, dis, left, frames, entries, noreturn) if left else set()
         if more:
-            return analyze(image, frozenset(more))
+            return analyze(image, frozenset(more), report)
 
     calls = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
     targets.add(dis, (i.end for i in calls), TargetClass.RA)

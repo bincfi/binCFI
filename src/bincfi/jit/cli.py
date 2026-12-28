@@ -10,6 +10,7 @@ from pathlib import Path
 
 from bincfi.jit import optin
 from bincfi.jit.catalog import ENGINE_BY_NAME, ENGINES, engine_word
+from bincfi.progress import Progress
 
 
 def add_parser(sub) -> None:
@@ -73,7 +74,8 @@ def _redo_engine_copies(root: Path, program: Path) -> list[str]:
                 continue
             m = RewrittenModule.from_path(copy)
             if m.header_u32(HEADER_JIT) == 0 and m.made != abi.made_by():
-                store.put(root, path)
+                with Progress().one(path) as stage:
+                    store.put(root, path, stage=stage)
                 redone.append(str(path))
         except (OSError, UnsupportedBinary, ValueError, SiteError):
             continue

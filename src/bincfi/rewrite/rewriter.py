@@ -19,6 +19,7 @@ from bincfi import abi
 from bincfi.analysis.module import Analysis, analyze
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.elf import writer
+from bincfi.progress import Stage
 from bincfi.rewrite.assemble import assemble
 from bincfi import jit
 from bincfi.rewrite import ehframe, ldso, libffi, rseq, sites
@@ -101,19 +102,23 @@ def rewrite(
     interp: str | None = None,
     relax: set[int] | frozenset[int] = frozenset(),
     debug_options: bool = False,
+    stage: Stage | None = None,
 ) -> RewriteResult:
     """`relax` lists indirect jumps (original addresses) that check both tables whatever
     their label (overrides; docs/design.md, "Policy"). `debug_options`: the runtime in the
-    copy (ld.so's, or a static program's) honours BINCFI_DEBUG_SS."""
+    copy (ld.so's, or a static program's) honours BINCFI_DEBUG_SS. `stage` is told what the
+    rewrite is doing and how far it is (progress.py)."""
+    tell = stage or (lambda name, share: None)
     path, output = Path(path), Path(output)
     if path.resolve() == output.resolve():
         raise ValueError("refusing to overwrite the original file")
     seconds: dict[str, float] = {}
 
     t = time.monotonic()
+    tell("analyzing", 0.0)
     original = path.read_bytes()
     image = ElfImage(original, path)
-    a = analyze(image)
+    a = analyze(image, report=lambda share: tell("analyzing", share))
     seconds["analyze"] = time.monotonic() - t
     if a.kcfi_checks:
         raise UnsupportedBinary(
@@ -134,6 +139,7 @@ def rewrite(
     jp = jit.plan(a, runtime=rt is not None)
 
     t = time.monotonic()
+    tell("translating", 0.0)
     em = emit_module(
         a,
         layout,
@@ -143,14 +149,17 @@ def rewrite(
         ffi=libffi.find(a),
         debug_options=debug_options and rt is not None,
         jit=jp.module,
+        report=lambda share: tell("translating", share),
     )
     seconds["emit"] = time.monotonic() - t
 
     t = time.monotonic()
+    tell("assembling", 0.0)
     asm = assemble(em.source, keep_asm)
     seconds["assemble"] = time.monotonic() - t
 
     t = time.monotonic()
+    tell("writing", 0.0)
     code = asm.text
     if code[:8] != b"BINCFI\0\0":
         raise AssertionError("assembled section does not start with the binCFI header")

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import bisect
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
 from bincfi.disasm.insn import LEGACY_PREFIXES, Flow, Insn, decode, make_decoder, prefix_insn
@@ -204,10 +204,14 @@ class Disassembler:
         anchors: Iterable[int] = (),
         candidates: Iterable[int] = (),
         max_rounds: int = 50,
+        report: Callable[[float], None] | None = None,
     ):
         self.image = image
+        self.report = report  # told the share of the code decoded so far (progress.py)
+        self._decoded = 0
         self.md = make_decoder()
         self.ranges = image.code_ranges
+        self._code_size = sum(r.end - r.start for r in self.ranges) or 1
         self.anchors = {a for a in anchors if image.in_code(a)} | {r.start for r in self.ranges}
         self.strong_anchors = frozenset(self.anchors)
         # Derived anchors (branch targets) whose bytes did not decode: never trusted again.
@@ -257,6 +261,9 @@ class Disassembler:
                 insns.append(prefix_insn(stopped, tail))
                 stopped = None
         self._chunk_cache[key] = (insns, stopped)
+        if self.report is not None:  # later rounds decode a few chunks again: at most 1
+            self._decoded += end - start
+            self.report(min(1.0, self._decoded / self._code_size))
         return insns, stopped
 
     def _sweep(self) -> tuple[list[Insn], list[SweepError]]:
@@ -396,5 +403,10 @@ class Disassembler:
         raise DisassemblyError(f"disassembly did not converge after {self.max_rounds} rounds")
 
 
-def disassemble(image: ElfImage, anchors: Iterable[int] = (), candidates: Iterable[int] = ()) -> Disassembly:
-    return Disassembler(image, anchors, candidates).run()
+def disassemble(
+    image: ElfImage,
+    anchors: Iterable[int] = (),
+    candidates: Iterable[int] = (),
+    report: Callable[[float], None] | None = None,
+) -> Disassembly:
+    return Disassembler(image, anchors, candidates, report=report).run()

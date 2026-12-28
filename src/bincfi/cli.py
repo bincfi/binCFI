@@ -7,10 +7,12 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from bincfi import __version__
-from bincfi.deploy import LOADER, SYSTEM_LOADER
+from bincfi.deploy import LOADER, SYSTEM_LOADER, PrewarmStopped
+from bincfi.progress import Progress, duration
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -23,7 +25,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     except (OSError, UnsupportedBinary) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
-    result = analyze(image)
+    with Progress().one(args.elf, stages={"analyzing": (0.0, 1.0)}) as stage:
+        result = analyze(image, report=lambda share: stage("analyzing", share))
     if args.output:
         args.output.write_text(json.dumps(to_json(result), indent=1) + "\n")
     if args.json:
@@ -49,14 +52,19 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         # a copy needs binCFI's runtime, its original code is not executable.
         interp = deploy.interpreter_for(image, args.loader)
         manifest = _manifest(args) if args.prewarm else []
-        result = rewrite(
-            args.elf,
-            args.output,
-            keep_asm=args.keep_asm,
-            interp=interp,
-            relax=set(args.relax or ()),
-            debug_options=args.debug_options,
-        )
+        display = Progress(quiet=args.quiet)
+        if not args.quiet and (notice := deploy.large_notice(Path(args.elf), once=False)):
+            display.print(notice)
+        with display.one(args.elf) as stage:
+            result = rewrite(
+                args.elf,
+                args.output,
+                keep_asm=args.keep_asm,
+                interp=interp,
+                relax=set(args.relax or ()),
+                debug_options=args.debug_options,
+                stage=stage,
+            )
     except (OSError, UnsupportedBinary, RewriteError, AssemblyError, ElfWriteError, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)
         return 2
@@ -75,6 +83,8 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             print(f"  interpreter: {interp}")
     if interp is not None and not Path(interp).exists():
         print(f"bincfi: note: {interp} is not installed yet: run `sudo bincfi install-loader`", file=sys.stderr)
+    elif interp is not None and (note := deploy.loader_note(Path(interp))):
+        print(f"bincfi: {note}", file=sys.stderr)
     if Path(args.elf).stat().st_mode & 0o6000:
         print(
             "bincfi: note: the original is setuid/setgid, the copy is not: an administrator grants that"
@@ -82,16 +92,26 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     if args.prewarm:
-        entries = deploy.prewarm(
-            [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
-            discover=not args.no_discover, loader=args.loader,
-        )
+        start = time.monotonic()
+        left_out: dict[str, str] = {}
+        try:
+            entries = deploy.prewarm(
+                [args.elf], root, manifest=manifest, jobs=args.jobs, exclude=[args.elf],
+                discover=not args.no_discover, skip=args.exclude or (), children=args.children, left_out=left_out,
+                display=display, loader=args.loader,
+            )
+        finally:
+            display.close()
         failed = [e for e in entries if not e.ok and not e.found]
-        for e in failed:
-            print(f"bincfi: {e.status}: {e.path or e.name} {e.error}".rstrip(), file=sys.stderr)
+        for e in (e for e in entries if not e.ok):
+            why = "" if not e.found else f" (found by discovery: {args.elf} fails if it loads it)"
+            print(f"bincfi: {e.status}: {e.path or e.name} {e.error}".rstrip() + why, file=sys.stderr)
         if not args.quiet:
             done = sum(e.status == "rewritten" for e in entries)
-            print(f"  store: {len(entries)} modules ({done} rewritten), {root}")
+            took = duration(time.monotonic() - start)
+            print(f"  store: {len(entries)} modules ({done} rewritten) in {took}, {root}")
+            if left_out:
+                print(f"  {_children_note(left_out)}")
         return 1 if failed else 0
     if interp is None:
         return 0
@@ -110,6 +130,15 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     return 0
+
+
+def _children_note(left_out: dict[str, str]) -> str:
+    """The programs discovery found and did not take, and what that means."""
+    names = sorted({Path(p).name for p in left_out})
+    shown = ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
+    n = len(left_out)
+    return (f"note: {n} program{'s' if n > 1 else ''} it may start left out ({shown}): a program without a copy runs"
+            " unprotected; --children takes them too")
 
 
 def _manifest(args: argparse.Namespace) -> list[Path]:
@@ -159,7 +188,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_store(args: argparse.Namespace) -> int:
-    from bincfi import store
+    from bincfi import deploy, store
     from bincfi.elf import UnsupportedBinary
     from bincfi.rewrite.assemble import AssemblyError
     from bincfi.rewrite.emit import RewriteError
@@ -171,7 +200,14 @@ def cmd_store(args: argparse.Namespace) -> int:
             if args.action == "put":
                 hit = store.lookup(root, f) if not args.force else None
                 old = store.outdated(hit) if hit else ""  # interfaces older than this binCFI's (abi.py)
-                path = hit if hit and not old else store.put(root, f, loader=args.loader)
+                if hit and not old:
+                    path = hit
+                else:
+                    display = Progress()
+                    if notice := deploy.large_notice(f):
+                        display.print(notice)
+                    with display.one(f) as stage:
+                        path = store.put(root, f, loader=args.loader, stage=stage)
                 print(f"{f}: {'already in the store' if hit and not old else 'rewritten'}: {path}" + (f" (was: {old})" if old else ""))
             else:  # path
                 hit = store.lookup(root, f)
@@ -264,7 +300,8 @@ def cmd_install_loader(args: argparse.Namespace) -> int:
     from bincfi import deploy
 
     try:
-        dest = deploy.install_loader(args.dest, args.source)
+        with Progress().one(args.source) as stage:
+            dest = deploy.install_loader(args.dest, args.source, stage=stage)
         print(f"installed {dest} (from {args.source})")
         if args.apt_hook:
             bincfi = Path(sys.prefix) / "bin" / "bincfi"
@@ -323,6 +360,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     extra: list[tuple[Path, str]] = []
     if args.trace:  # PROGRAMS is one command line: run it, prewarm what its processes loaded
         programs = [program_path(args.programs[0])]
+        print(f"  tracing     {' '.join(args.programs)} (it runs now, unprotected)", flush=True)
         try:
             rc, seen = discover.trace(list(args.programs))
         except (OSError, RuntimeError) as exc:
@@ -331,32 +369,50 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         print(f"  traced      {' '.join(args.programs)}: exit status {rc}, {len(seen)} programs and libraries", flush=True)
         extra = [(p, f"traced: {args.programs[0]}") for p in seen]
 
+    display = Progress(quiet=args.quiet)
+    # On a terminal the bar says what is going on, and only what went wrong stays on the screen;
+    # a file or a pipe gets every module.
+    brief = args.quiet or (display.live and sys.stdout.isatty() and not (args.verbose or args.dry_run))
+    start = time.monotonic()
+    left_out: dict[str, str] = {}
+
     def show(e) -> None:
-        if args.quiet and e.ok:
+        if brief and e.ok:
             return
         where = e.path or e.name
         detail = f"  ({e.seconds:.1f} s)" if e.status == "rewritten" else (f"  {e.error}" if e.error and not e.found else "")
+        if e.status == "to rewrite" and (cost := deploy.rewrite_cost(e.path)):
+            detail = f"  ({cost})"
         why = f"  [{e.found}]" if e.found else ""
         old = f"  [was: {e.outdated}]" if e.outdated else ""
-        print(f"  {e.status:<11s} {where}{detail}{why}{old}", flush=True)
+        display.print(f"  {e.status:<11s} {where}{detail}{why}{old}", file=sys.stdout)
 
     for prog in programs:
         if runs := deploy.script_programs(prog):
             print(f"  script      {prog}: run by {' and '.join(map(str, runs))}")
-    entries = deploy.prewarm(
-        programs,
-        root,
-        manifest=manifest,
-        jobs=args.jobs,
-        force=args.force,
-        progress=show,
-        discover=not args.no_discover,
-        extra=extra,
-        skip=args.exclude or (),
-        dry_run=args.dry_run,
-        refresh=args.refresh,
-        loader=args.loader,
-    )
+    try:
+        entries = deploy.prewarm(
+            programs,
+            root,
+            manifest=manifest,
+            jobs=args.jobs,
+            force=args.force,
+            progress=show,
+            discover=not args.no_discover,
+            extra=extra,
+            skip=args.exclude or (),
+            dry_run=args.dry_run,
+            refresh=args.refresh,
+            children=args.children,
+            left_out=left_out,
+            display=display,
+            loader=args.loader,
+        )
+    finally:
+        display.close()
+    if args.dry_run:
+        for p, why in sorted(left_out.items()):
+            print(f"  left out    {p}  [{why}]")
     statuses = ("to rewrite", "rewritten", "cached", "failed", "no build-id", "not found")
     counts = {s: sum(1 for e in entries if e.status == s) for s in statuses}
     found = [e for e in entries if e.found]
@@ -364,11 +420,13 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
         f"{len(entries)} modules: "
         + ", ".join(f"{n} {s}" for s, n in counts.items() if n)
         + (f" ({len(found)} found by discovery)" if found else "")
-        + f"; store {root}"
+        + f" in {duration(time.monotonic() - start)}; store {root}"
     )
     if bad := [e for e in found if not e.ok]:
         print(f"note: {len(bad)} modules discovery found could not be rewritten (listed above): the programs"
               " fail only if they load them")
+    if left_out and not args.quiet:
+        print(_children_note(left_out))
     if note := deploy.loader_note():
         print(note)
     from bincfi.jit import optin
@@ -407,8 +465,15 @@ def _add_manifest_options(p: argparse.ArgumentParser) -> None:
         "--no-discover",
         action="store_true",
         help="take only the programs, their dependencies and the manifests: not what discovery finds they may"
-        " load or start (library names, name patterns, paths and plugin directories in their strings, private"
+        " load (library names, name patterns, paths and plugin directories in their strings, private"
         " library directories, built-in manifests of the software they load)",
+    )
+    p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
+    p.add_argument(
+        "--children",
+        action="store_true",
+        help="also take the programs discovery finds they may start, and what those need (without a store copy a child"
+        " runs unprotected, in every mode)",
     )
 
 
@@ -510,8 +575,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser(
-        "prewarm", help="rewrite into the store everything the programs load or start: dependencies, manifests and"
-        " what discovery predicts"
+        "prewarm", help="rewrite into the store every library the programs load: dependencies, manifests and"
+        " what discovery predicts (with --children, also the programs they may start)"
     )
     p.add_argument(
         "programs", nargs="+", metavar="PROGRAM", help="programs (paths, or names in PATH) or #! scripts (with --trace: one command line)"
@@ -524,7 +589,6 @@ def build_parser() -> argparse.ArgumentParser:
         " load (an LD_AUDIT library; put -- before the command if it has options)",
     )
     p.add_argument("-n", "--dry-run", action="store_true", help="list what would be rewritten, and why; rewrite nothing")
-    p.add_argument("--exclude", action="append", metavar="GLOB", help="leave out modules whose path or name matches; repeatable")
     p.add_argument("--force", action="store_true", help="rewrite modules the store already has")
     p.add_argument(
         "--refresh",
@@ -533,7 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
-    p.add_argument("-q", "--quiet", action="store_true", help="list only modules that are not in the store")
+    p.add_argument("-q", "--quiet", action="store_true", help="no progress; list only modules that are not in the store")
+    p.add_argument("-v", "--verbose", action="store_true", help="list every module, on a terminal too")
     p.set_defaults(func=cmd_prewarm)
 
     from bincfi.jit import cli as jit_cli
@@ -548,8 +613,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 1
+    if getattr(args, "children", False) and args.no_discover:
+        parser.error("--children takes what discovery finds: it does not go with --no-discover")
     try:
         return args.func(args)
+    except PrewarmStopped as stop:
+        print(f"bincfi: stopped: {stop.done} of {stop.total} modules rewritten; they stay in the store, and the same"
+              " command goes on from there", file=sys.stderr)
+        return 130
+    except KeyboardInterrupt:
+        print("bincfi: stopped", file=sys.stderr)
+        return 130
     except BrokenPipeError:  # output piped into `head` and the like
         import os
 

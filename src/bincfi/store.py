@@ -6,6 +6,7 @@ Layout, shared with the instrumented ld.so (runtime/ldso/rt.c, swap_in):
     <root>/f12/<first two hex digits of the build-id>/<remaining hex digits>
     <root>/overrides/<build-id>
     <root>/jit/<the program's absolute path, symbolic links resolved>   (jit/optin.py)
+    <root>/discovery.json   (what prewarm read in each module: a cache, discover.Memory)
 
 `f12` is the binCFI header format the loader understands (abi.FORMAT; which copies of that
 format a loader runs: the interface vector, docs/abi.md). The loader looks a module up by
@@ -34,6 +35,7 @@ from bincfi.elf import ElfImage
 
 FORMAT_DIR = f"f{abi.FORMAT}"  # copies of another header format are never looked up (abi.py)
 OVERRIDES_DIR = "overrides"
+DISCOVERY = "discovery.json"
 
 
 def default_root() -> Path:
@@ -52,12 +54,19 @@ def path_for(root: str | os.PathLike, build_id: str) -> Path:
     return Path(root) / FORMAT_DIR / build_id[:2] / build_id[2:]
 
 
+def discovery_path(root: str | os.PathLike) -> Path:
+    return Path(root) / DISCOVERY
+
+
 def lookup(root: str | os.PathLike, original: str | os.PathLike) -> Path | None:
     """The store copy of `original`, if there is one."""
     bid = ElfImage.from_path(original).build_id
-    if not bid:
-        return None
-    p = path_for(root, bid)
+    return lookup_id(root, bid) if bid else None
+
+
+def lookup_id(root: str | os.PathLike, build_id: str) -> Path | None:
+    """The store copy of the module with this build-id, if there is one."""
+    p = path_for(root, build_id)
     return p if p.is_file() else None
 
 

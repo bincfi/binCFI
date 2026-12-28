@@ -113,7 +113,7 @@ The kernel enters user code only at signal delivery, signal return, an rseq abor
 | static (no `PT_INTERP`) with a store copy | `execve(copy, argv)` |
 | static without a store copy | execve as is, as for set-id ("static, not in the store") |
 
-A child that is not ready for CFI runs as it is in every mode, deny included (user decision, 2026-12-21): following is best effort, CFI protects the process itself, and a program may run anything (§8). Before, deny refused set-id and static misses with `EACCES`.
+A child that is not ready for CFI runs as it is in every mode, deny included (user decision, 2026-12-21): following is best effort, CFI protects the process itself, and a program may run anything (§8). So `prewarm` takes the programs it finds a program may start only with `--children` (cases.md DEP-11). Before, deny refused set-id and static misses with `EACCES`.
 
 4. `warn` (`FOLLOW_EXEC`): instead of redirecting, warn "exec not followed" and execve as is. Children without a store copy and set-id ones are reported as above.
 5. If the redirected execve fails, the original execve is made.

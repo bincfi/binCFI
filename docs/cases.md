@@ -2403,6 +2403,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   - Built-in manifests applied by the software loaded (`# applies to:`: perl, python3,
     binutils, gconv).
   - System directories are never taken whole, and a pattern needs 3 characters of its own name.
+  - Since DEP-11 the programs found (tshark's, apt-get's) are taken with `--children` only.
   - `--dry-run` shows each module's reason; `--exclude` drops a module and what only it brings.
   - `--trace CMD` adds what a real run's processes open (LD_AUDIT).
 - **Why:**
@@ -2445,6 +2446,117 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   carry oom_score_adj 1000. `test_rewrite_memory` checks the estimate against libc's measured
   peak. Measured: `bincfi prewarm /usr/bin/nm -j 8` into an empty store on this 16 GB machine
   rewrote libLLVM alone in 482 s at a 14.6 GB peak, and nothing was killed.
+- **Commit:** (this change).
+
+### DEP-9 A long prewarm looked hung, ran one rewrite at a time, and left files when stopped
+- **Where:** `bincfi rewrite /usr/bin/ls -o ls.cfi --prewarm` on a machine whose memory another
+  program was using (2.6 GB free): 732 rewrites, about 2 minutes, no output. `/usr/bin/as`, the
+  same way, was at libLLVM (minutes) when the user stopped it.
+- **Symptom:**
+  - Nothing on the screen: `rewrite --prewarm` passed no `progress`, and `prewarm` prints a
+    module only once it is finished.
+  - One rewrite at a time: `default_jobs` allowed 1.5 GB for each, though 735 of the 782
+    modules of such a set are estimated below 128 MB.
+  - Ctrl+C left an empty file in the store: the parent ended its rewrites before they could
+    remove it. A parent killed by `timeout` left libLLVM's rewrite running.
+- **Fix:**
+  - `progress.py`: a bar weighted by code size, and each module in work with its stage, percentage
+    and time. The rewriter reports its stages (`rewrite(stage=)`); a rewrite in a process of its
+    own sends them through the pipe that returns its result.
+  - `_put_parallel` alone decides by memory: at most 8 jobs, each started when its estimate fits
+    the memory free at that moment. A single job goes the same way.
+    - What a running rewrite may still take is its estimate less what it has taken itself: a
+      forked process has all of its parent's pages from the start (83 MB for `as`, 1 MB of them its
+      own), and counting those as taken let too many start.
+    - Memory is read when a rewrite ends and every half second, once for all that wait, not for
+      each of them at every message (20 to 40% of a core with 700 waiting; now under 1%).
+  - Only the parent acts on Ctrl+C; it ends the rewrites with SIGTERM, which unwinds as an
+    exception, as do SIGHUP and the parent's death (`PR_SET_PDEATHSIG`).
+  - Discovery's string scan is linear: its regular expression was quadratic in the length of a
+    printable run, and held the interpreter for 7 s on a Go program (`snapctl`).
+- **Why:** a command that is silent for a minute cannot be told from one that hangs, and the
+  count of finished modules says nothing while one large module is in work.
+- **Test:** `test_progress.py`: on a pseudo-terminal, no silence of 2 s while one module is
+  rewritten, in the command's own process and in another; the bar, the time left, plain lines off
+  a terminal; Ctrl+C, a closed terminal and a killed parent leave no process and no unfinished
+  file; jobs under low memory, with a large parent, and with a hundred modules waiting. The scan gives the same strings on the 781 modules of `as`'s set.
+- **Commit:** (this change).
+
+### DEP-10 Every prewarm scanned every module again
+- **Where:** `bincfi rewrite /usr/bin/as --prewarm` right after the same for `ls`: 765 of its 783
+  modules were in the store and not rewritten, but all 783 were scanned again (about 15 s).
+- **Symptom:** none but time: the store keeps rewritten copies, and what discovery reads in a
+  module (its strings, RUNPATH, soname, build-id) was thrown away after each run.
+- **Fix:** `discover.Memory` keeps these facts in `<store>/discovery.json`, by path; an entry
+  holds while the file's inode, size, modification time and change time are the same. What the
+  names resolve to is not kept: it depends on the disk, not on the module.
+- **Why:** the facts depend on the file's contents only. The change time is part of the key
+  because package managers set the modification time; an upgrade makes a new inode anyway. The
+  file is a cache: missing, damaged or of another version, it is made again, and a run stopped
+  half-way keeps what it has read.
+- **Measured** (discovery and the check of the store, 2026-12-27): ls 4 s, ls again 1 s, as 7 s
+  (libLLVM is new to it), as again 1 s, man 1 s (815 modules), git 2 s (813).
+- **Test:** `test_discover.py`: a second run scans nothing, a second program only what is new; a
+  plugin added or removed since is seen; an upgraded file with its old modification time is read
+  again; damaged files; two runs at once; the set is the same as without the memory; a dry run
+  makes no store.
+- **Commit:** (this change).
+
+### DEP-11 prewarm followed programs that would never run
+- **Where:** `ls`: 773 modules, of which it needs 8. Its LS_COLORS codes "ex", "su", "sg" and
+  "ln" are also programs in /usr/bin: `ex` is vim, which brings libpython, its manifest and
+  apt's libraries; `su` brings PAM, then systemd. `as` holds "view", "nop" and "eject".
+- **Symptom:** minutes of rewriting for programs the command cannot start. DEP-7 treated a
+  missed program like a missed library, which stops (deny) or crashes (warn) its process.
+- **Fix:**
+  - The programs discovery finds, and what only they bring in, are left out, counted and named
+    in a note; `--children` takes them. Programs named on the command line or found by `--trace`
+    are always taken.
+  - With `--children`, a bare word counts as a program's name only if the program imports a
+    function that starts programs (`discover.STARTS`): exec, spawn, `system`, `popen`, or the
+    equivalent of libpipeline (`man`), GLib, Qt, libuv or APR. A static program may start any.
+  - `discover.is_program`: ET_EXEC or DF_1_PIE. In doubt a library, since that is what must not
+    be missed: libcap's PAM plugin `pam_cap.so` has an interpreter and no soname, `libc.so.6` and
+    `libcap.so.2` have an interpreter.
+- **Why:** a child without a store copy runs as it is, in every mode (user, 2026-12-21,
+  docs/syscalls.md §3), so taking it adds protection but nothing breaks without it. The user
+  chose libraries only by default (2026-12-27). A library's own import of exec says nothing
+  about the program: `ls` links libselinux, which imports `execve`.
+- **Measured** (modules by default; with `--children`; before): ls 269, 273, 773; as 284, 288, 783;
+  curl 306, 310, 335; git 268, 813, 813; man 272, 815, 815; tshark 325, 843, 843. `ls` into an empty
+  store: 14 s (2 minutes before, one job at a time).
+- **Test:** `test_discover.py`: programs left out and named, taken with `--children`; the word rule
+  with and without exec, through a libpipeline stand-in, static; programs and libraries told
+  apart (an interpreter without a soname, libc).
+- **Commit:** (this change).
+
+### DEP-12 libLLVM held up everything else, unannounced, at a wrong estimate
+- **Where:** `as`, `nm`, `ar` or `objdump` with LLVM installed: BFD's plugin directory has LLVMgold,
+  which needs libLLVM. Largest first, it ran before the other 283 modules of `as`'s set.
+- **Symptom:** for 8 to 13 minutes nothing else came into the store, and stopping the run lost
+  those minutes and left `as` with no libraries. Nothing said beforehand what it would take.
+- **Shape:** lld put libLLVM's read-only data into its executable segment: 57 MB of code in 118 MB
+  (node 18: 24 MB in 80 MB). `code_size` counted the segment, so `rewrite_memory` gave 38 GB, and
+  the bar's weight was twice too large. libicudata (no code, a 31 MB file) was estimated at
+  0.08 GB and takes 0.18 GB.
+- **Fix:**
+  - A module larger than the whole memory budget runs alone after all the others, the largest last.
+  - `large_notice`: before a module with more than 10 MB of code starts, a line gives its name, why
+    it was taken, its memory and time, and, if discovery brought it in, the `--exclude` that leaves
+    it out and what that breaks. A dry run gives the cost too. `rewrite --prewarm` takes `--exclude`,
+    and names a library that discovery found and that failed (it said nothing and succeeded).
+  - `code_size` adds up the executable sections, which are what the rewriter decodes;
+    `rewrite_memory` is 48 MB + 5 bytes per byte of the file + 300 per byte of code.
+- **Why:** nothing is skipped (user, 2026-12-27): without libLLVM `nm` and `ar` stop (deny) or
+  crash (warn), tested. Per byte of code, every measured module above 1 MB takes 256 to 305 bytes,
+  so one factor is enough once code is what is counted.
+- **Measured** (2026-12-27, 16 GB of memory, 11 GB of it free): `bincfi rewrite /usr/bin/as -o as.cfi
+  --prewarm` into an empty store: 283 modules in 584 s, the other 282 before libLLVM started; libLLVM
+  peaked at 16.2 GB (12.2 resident, 4.0 swapped; estimate 18); never more than 1.4 s without a change
+  on the screen. `as`, `nm`, `ar` and `objdump` then give the originals' output in warn and deny mode.
+- **Test:** `test_deploy.py`: large modules last and alone, the notices, none when quiet, largest
+  first when there is room; the estimates against six measured peaks; read-only data in an
+  executable segment; `rewrite --exclude`; a failed library named.
 - **Commit:** (this change).
 
 ## Toolchains and distributions (M5e)
@@ -3154,8 +3266,8 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **gdb breakpoints in rewritten code do not hit** (3 coreutils tests skip themselves).
   `r_brk` and the SystemTap probes are in the original code, so gdb does not see library
   loads under the binCFI loader. This is part of M7 (`.bincfi.map`).
-- **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is beyond the
-  Python rewriter: about 7 minutes and 15 GB. Phase 2.
+- **libLLVM** (57 MB of code, loaded by BFD's LLVMgold plugin and by mesa) is slow in the
+  Python rewriter: 8 to 13 minutes and 16 GB (DEP-12). Phase 2.
 
 ### Known gaps after M5b (2026-12-21)
 

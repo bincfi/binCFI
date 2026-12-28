@@ -23,7 +23,7 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), progress.py (the progress display of long commands), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
                  core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
@@ -73,7 +73,10 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Loader runtime: opening copies | rt.c `read_elf`, `store_open`, `swap_in`, `abi_refused`, `report_original`, `register_mapped` |
 | JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
 | JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
-| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies`; discover.py |
+| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
+| Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `is_program`, `starts_programs`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
+| Prewarm's scheduling (processes, memory, large modules last, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `code_size`, `large_notice`, `default_jobs` |
+| Progress display | progress.py `Progress` (`plan`, `begin`, `stage`, `end`; `one` for a command's own rewrite); a rewrite reports through `rewrite(stage=)` |
 | CLI | cli.py `main` and its `cmd_*` functions; jit/cli.py `cmd_jit` |
 
 **Reading code, to keep the context small:** read a whole function or section in one call (Read with offset/limit, or one `sed -n` over its full range), not in 30-line steps; combine greps into one pattern over the files needed; start from this map. Long work goes into fresh sessions from a handover note (PROGRESS.md, `~/bincfi-jit/HANDOVER.md`): every call re-reads the whole context.
@@ -90,6 +93,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 - **Every fix made for a specific binary or code shape gets an entry in [docs/cases.md](docs/cases.md)** (next free ID in its area), in the same commit as the fix; cite the ID in the test or code comment.
 - Before committing an analysis change, run `scripts/compare_analysis.py --base HEAD` on the modules it was made for and a few large unrelated ones (libc, libstdc++, python3.12, perl): every target a table lost must be explained.
 - Rewritten executables must work in both launches: directly (`./prog.cfi`, kernel starts the loader from PT_INTERP) and through the loader (`bincfi run`). Tests that need a direct launch give the copy a short `/tmp` symlink as interpreter (`cfi_runtime.short_loader`; `short_loader` in tests/apps) until `/lib64/ld-bincfi64.so.2` is installed. No test runs a copy under the system loader: it faults at its entry point.
+- **Every command that can take more than about 2 seconds shows its progress** (progress.py; user, 2026-12-27: silence reads as a hang): a bar and what is being done right now, on stderr. Something changes every second, inside one large module too, and a step that takes minutes or much memory is announced before it starts. The Python API stays silent unless given a `Progress`.
 - Whole-process tests use the `cfi_runtime` fixture (tests/conftest.py): the rewritten loader and a session store with rewritten libc; `cfi_runtime.run([prog, args])`; `cfi_runtime.put_dependencies(prog[, manifest])` puts the rest of what a program loads.
 
 ## Common Commands
@@ -121,9 +125,10 @@ BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (o
                                  # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
-uv run bincfi prewarm /usr/bin/perl --manifest perl [--store DIR] [-j N] [--refresh]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
+uv run bincfi prewarm /usr/bin/perl --manifest perl [--children] [--store DIR] [-j N] [--refresh] [-q|-v]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
                                  # plus what discovery predicts (discover.py: strings, plugin dirs, RUNPATH, siblings; -n shows why;
-                                 # --exclude GLOB, --no-discover); --trace -- CMD ARGS: what a real run loads (LD_AUDIT)
+                                 # --exclude GLOB, --no-discover): the libraries; --children: also the programs it may start (without a copy
+                                 # they run unprotected in every mode); --trace -- CMD ARGS: what a real run loads and starts (LD_AUDIT)
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8):
