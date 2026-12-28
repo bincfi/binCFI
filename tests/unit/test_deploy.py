@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -347,7 +348,7 @@ def test_default_manifest_reads_nsswitch(tmp_path, assemble, files_is_a_stub):
     assert got == [libs / n for n in expected]
 
 
-def test_read_manifest(tmp_path):
+def test_read_manifest(tmp_path, monkeypatch):
     from bincfi import deploy
 
     (tmp_path / "a" / "b").mkdir(parents=True)
@@ -367,6 +368,13 @@ def test_read_manifest(tmp_path):
         assert {p for p in Path(d).glob("*.so") if p.is_file()} <= binutils, d
     with pytest.raises(ValueError, match="built-in manifest"):
         deploy.read_manifest("no-such-manifest")
+    # DEP-13: from /usr/bin, `python3` is still the built-in manifest, not the program
+    want = deploy.read_manifest("python3")
+    (tmp_path / "python3").write_bytes(b"\x7fELF\xe0\x00")
+    monkeypatch.chdir(tmp_path)
+    assert deploy.read_manifest("python3") == want
+    (tmp_path / "python3").write_text(f"{tmp_path}/single.so\n")
+    assert deploy.read_manifest("./python3") == [tmp_path / "single.so"]
 
 
 @pytest.fixture
@@ -403,15 +411,19 @@ def test_prewarm_modules_needed_by_soname_of_a_sibling(tmp_path):
 
 def test_rewrite_memory():
     """The estimate stays above what rewrites were measured to use (deploy.REWRITE_BASE), and
-    not far above. Measured on Ubuntu 24.04; another version of a library is about as large."""
+    not far above. The peaks are of Ubuntu 24.04's files: another release's differ in size, and
+    their estimates with them."""
     from bincfi import deploy
 
+    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
+    system = platform.freedesktop_os_release()
+    if (system["ID"], system.get("VERSION_ID")) != ("ubuntu", "24.04"):
+        pytest.skip("the peaks were measured on Ubuntu 24.04's files")
     libs = Path("/usr/lib/x86_64-linux-gnu")
     measured = {libs / "libc.so.6": 0.48e9, libs / "libstdc++.so.6": 0.41e9, libs / "libcrypto.so.3": 0.96e9,
                 libs / "libicudata.so.74": 0.18e9, Path("/usr/bin/python3.12"): 0.91e9, Path("/usr/bin/gdb"): 1.7e9}
     got = {p.name: deploy.rewrite_memory(p) / peak for p, peak in measured.items() if p.exists()}
     assert "libc.so.6" in got and all(1.02 < r < 1.5 for r in got.values()), got
-    assert deploy.rewrite_memory(Path("/nonexistent")) == deploy.REWRITE_MEMORY
 
 
 def test_code_size_leaves_out_read_only_data(tmp_path):
@@ -513,6 +525,96 @@ def test_rewrite_exclude(prog_with_lib, cfi_runtime, tmp_path):
     assert store.lookup(root, prog_with_lib["lib"]) is None
     assert main(cmd) == 0
     assert store.lookup(root, prog_with_lib["lib"]) is not None
+
+
+@pytest.mark.parametrize("name", ["uses_lib", "./uses_lib"])
+def test_a_program_named_without_its_directory(name, prog_with_lib, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """DEP-13: from the program's own directory, `rewrite --prewarm`, `prewarm` and `audit` find
+    what it needs, as they do for its whole path."""
+    prog, lib = prog_with_lib["uses_lib"], prog_with_lib["lib"]
+    root, copy = tmp_path / "store", tmp_path / "copy"
+    shutil.copytree(cfi_runtime.store, root)  # libc
+    monkeypatch.chdir(prog.parent)
+    assert deploy.dependencies(Path(name)) == deploy.dependencies(prog) != []
+    where = ["--store", str(root)]
+    only = ["--no-discover", "--no-default-manifest"]
+    assert main(["prewarm", name, "-n", *only, *where]) == 0
+    assert str(lib) in capsys.readouterr().out
+    assert main(["rewrite", name, "-o", str(copy), "--loader", str(cfi_runtime.short_loader), *where]) == 0
+    assert "not in the store" in (err := capsys.readouterr().err) and "lib.so" in err
+    assert main(["audit", name, *where]) == 1
+    assert any(line.split()[:2] == ["lib.so", "missing"] for line in capsys.readouterr().out.splitlines())
+    assert main(["rewrite", name, "-o", str(copy), "--loader", str(cfi_runtime.short_loader), "--prewarm", *only, *where]) == 0
+    assert store.lookup(root, lib) is not None
+    r = subprocess.run([copy], env=cfi_runtime.env(BINCFI_STORE=str(root), BINCFI_UNINSTRUMENTED="deny"), capture_output=True, text=True)
+    want = subprocess.run([prog], capture_output=True, text=True)
+    assert (r.returncode, r.stdout, r.stderr) == (0, want.stdout, "")
+
+
+def test_a_failed_trace_is_not_an_empty_one(prog_with_lib, cfi_runtime, tmp_path, monkeypatch, capsys):
+    """DEP-13: a program whose needs the loader cannot list fails by name; what discovery found
+    is listed, and the command still succeeds. A static program needs nothing."""
+    prog = prog_with_lib["uses_lib"]
+    bad = prog.with_name("bad")
+    data = bytearray(prog.read_bytes())
+    data[7] = 0x42  # EI_OSABI: one the loader refuses
+    bad.write_bytes(data)
+    bad.chmod(0o755)
+    with pytest.raises(deploy.TraceError, match=f"could not list what {bad} needs: .*ABI"):
+        deploy.dependencies(bad)
+    with pytest.raises(deploy.TraceError):
+        deploy.prewarm_modules([bad])
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)
+    only = ["--no-discover", "--no-default-manifest", "--store", str(root)]
+    assert main(["prewarm", str(bad), *only]) == 1
+    assert f"failed      {bad}  " in (out := capsys.readouterr().out) and "could not list" in out, out
+    assert main(["audit", str(bad), "--store", str(root)]) == 2
+    assert "could not list" in capsys.readouterr().err
+    rewrite = ["rewrite", str(bad), "-o", str(tmp_path / "copy")]
+    assert main([*rewrite, "--store", str(root)]) == 0
+    assert "could not check" in capsys.readouterr().err
+    assert main([*rewrite, "--prewarm", *only]) == 1
+    assert f"failed: {bad}" in (err := capsys.readouterr().err) and "could not list" in err, err
+    entries = deploy.prewarm([], root, extra=[(bad, "a guess")], dry_run=True)
+    assert [(e.path, e.found) for e in entries if e.status == "failed"] == [(bad, "a guess")]
+    (tmp_path / "s.c").write_text("int main(void) { return 0; }\n")
+    if gcc_builds("-static"):
+        subprocess.run(["gcc", "-static", "-o", tmp_path / "static", tmp_path / "s.c"], check=True)
+        assert deploy.dependencies(tmp_path / "static") == []
+
+
+def test_libraries_loaded_by_path(prog_with_lib, cfi_runtime, tmp_path, monkeypatch):
+    """DEP-14: LD_PRELOAD's libraries, a needed name that is a path, and a directory with a
+    space in its name; the loader itself is not one of a program's modules."""
+    prog, lib = prog_with_lib["uses_lib"], prog_with_lib["lib"]
+    d = tmp_path / "my libs"
+    d.mkdir()
+    (tmp_path / "a.c").write_text("int agent(void) { return 1; }\n")
+    (tmp_path / "m.c").write_text("int plain(void); int agent(void);\nint main(void) { return plain() * 0 + agent() - 1; }\n")
+    agent = tmp_path / "libagent.so"
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", agent, tmp_path / "a.c"], check=True)
+    shutil.copy(lib, d / "libspace.so")
+    linked = tmp_path / "linked"  # DT_NEEDED: /.../libagent.so (no soname), and libspace.so in "my libs"
+    subprocess.run(["gcc", "-o", linked, tmp_path / "m.c", agent, f"-L{d}", "-l:libspace.so", f"-Wl,-rpath,{d}"], check=True)
+    needs = dict(deploy.dependencies(linked))
+    assert (needs["libagent.so"], needs["libspace.so"]) == (agent, d / "libspace.so"), needs
+    assert not any(n.startswith("ld-linux") or "vdso" in n for n in needs), needs
+
+    root = tmp_path / "store"
+    shutil.copytree(cfi_runtime.store, root)
+    assert "libagent.so" not in dict(deploy.dependencies(prog))
+    monkeypatch.chdir(tmp_path)
+    for preload in ("./libagent.so", str(agent)):
+        monkeypatch.setenv("LD_PRELOAD", preload)
+        assert dict(deploy.dependencies(prog))["libagent.so"] == agent
+    env = cfi_runtime.env(BINCFI_STORE=str(root), BINCFI_UNINSTRUMENTED="deny")
+    deploy.prewarm([prog], root, jobs=2, exclude=[agent])
+    r = cfi_runtime.run([prog], env=env)
+    assert r.returncode == 127 and f"not instrumented: {agent}".encode() in r.stderr, r.stderr
+    assert all(e.ok for e in deploy.prewarm([prog], root, jobs=2))
+    r = cfi_runtime.run([prog], env=env)
+    assert (r.returncode, r.stdout, r.stderr) == (0, subprocess.run([prog], capture_output=True).stdout, b"")
 
 
 def test_put_parallel_memory_budget(monkeypatch, tmp_path):

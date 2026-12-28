@@ -163,6 +163,15 @@ def _prewarm_in_the_middle(root: Path) -> tuple[subprocess.Popen, list[int]]:
     return proc, [int(p) for p in Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()]
 
 
+def _running(pid: int) -> bool:
+    """Not ended. An ended process whose parent is gone stays as a zombie where process 1 does
+    not reap it: in a distribution root, pytest itself is process 1 (scripts/roots.py)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 def _unfinished(root: Path) -> list[str]:
     return [f for _, _, files in os.walk(root) for f in files if f.startswith(".")]
 
@@ -181,9 +190,9 @@ def test_a_stopped_prewarm_leaves_nothing(how, tmp_path):
     if how == "ctrl-c":
         assert proc.returncode == 130 and "stopped: 0 of 1 modules rewritten" in err and "Traceback" not in err, err
     deadline = time.monotonic() + 10
-    while any(Path(f"/proc/{p}").exists() for p in rewrites) and time.monotonic() < deadline:
+    while any(map(_running, rewrites)) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert not [p for p in rewrites if Path(f"/proc/{p}").exists()]
+    assert not [p for p in rewrites if _running(p)]
     assert not _unfinished(tmp_path)
 
 
@@ -196,11 +205,17 @@ def test_jobs_follow_the_memory_estimates(monkeypatch, tmp_path):
 
     free = tmp_path / "free"  # read by the scheduler, written by the first rewrite
     free.write_text("1000")
+    second = tmp_path / "second"  # the second rewrite started
 
     def fake_put(root, path, options):
         start = time.monotonic()
-        if path.name == "m0":
-            free.write_text("0")  # another program took it all
+        if path.name == "m1":
+            second.touch()
+        if path.name == "m0":  # another program takes it all, once two are running
+            while not second.exists() and time.monotonic() < start + 10:
+                time.sleep(0.01)
+            (tmp_path / "none").write_text("0")
+            os.replace(tmp_path / "none", free)  # the scheduler never reads half a file
         time.sleep(0.4)
         return path, 0.0, f"{start} {time.monotonic()}"
 
@@ -282,4 +297,5 @@ def test_a_rewrite_reports_its_stages(tmp_path):
     assert list(dict.fromkeys(n for n, _ in seen)) == list(progress.STAGES)
     analysis = [s for n, s in seen if n == "analyzing"]
     assert analysis == sorted(analysis) and len(analysis) > 100 and analysis[-1] <= 1.0
-    assert deploy.rewrite_weight(lib) > ElfImage.from_path(lib).load_segments[0].filesz
+    text = next(s.size for s in ElfImage.from_path(lib).sections if s.name == ".text")
+    assert deploy.rewrite_weight(lib) > text > 0

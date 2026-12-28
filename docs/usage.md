@@ -197,9 +197,15 @@ For each module it takes (the programs, their libraries, and each module found t
 - **Manifests:**
   - The default manifest: what glibc loads itself (the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s).
   - Each built-in manifest whose software is loaded: `perl` when libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
-  - Your own files with `--manifest FILE`, one path or glob per line.
+  - Your own files with `--manifest FILE`, one path or glob per line. For a file called like a built-in manifest, write `./perl`.
 
 It never takes a whole system directory, because every program would get all of it. Those are `/`, `/usr/bin`, `/usr/lib`, the library directories, `/etc`, `/opt`, `/tmp` and home directories. It skips directories under `/proc`, `/sys`, `/dev` or `/run`, and directories with more than 2000 entries.
+
+**Preloaded libraries** (monitoring agents, jemalloc) are taken when `prewarm` sees them as the program will: those in `/etc/ld.so.preload` always, and those in `LD_PRELOAD` when you run `prewarm` with the same value. A service often sets it in its unit file, so give it here too. `rewrite --prewarm` and `audit` work the same way:
+
+```bash
+LD_PRELOAD=/opt/agent/libagent.so bincfi prewarm /usr/bin/python3
+```
 
 Each module found says why:
 
@@ -236,7 +242,8 @@ If you leave it out, or stop there with Ctrl+C, `as` and `objdump` still work: t
 **What prewarm still misses:**
 
 - library names that come only from configuration files or the user (Python modules a script imports beyond the `python3` manifest, plugins listed in a configuration file outside the plugin directory);
-- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`).
+- programs a script or a user starts by name (a shell running commands: prewarm them, or use `--trace`);
+- NSS's `libsoftokn3.so` and `libfreeblpriv3.so` on Debian 11 and Ubuntu 20.04 and 22.04, which keep them in a directory of their own. For a program that uses NSS there (`pdfsig`, for one), add `/usr/lib/x86_64-linux-gnu/nss/*.so` to the command.
 
 Such a program runs unprotected with a warning, in every mode. Such a library stops the program in `deny` mode, and crashes it in the others.
 

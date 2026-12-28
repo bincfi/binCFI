@@ -35,20 +35,20 @@ binCFI enforces CFI on binaries as they are shipped:
 
 ## Status
 
-In development; release 0.2.0 has milestones M0–M5, M5b, M5c and M5e:
+In development; release 0.3.0 has milestones M0–M5, M5b, M5c, M5d and M5e:
 
 - **Whole-process protection:** executables, all their libraries and `ld.so` are rewritten.
 - **Two ways to run:** directly (`./prog.cfi`) or through `bincfi run`.
 - **Original code is never executed:** a rewritten copy keeps every original byte, but only its translated code runs.
 - **Calls and returns pair**, so the CPU's return predictor keeps working.
-- **A software shadow stack** checks returns exactly where it tracks the frame (M5c). Elsewhere, returns are checked against the table of valid return targets.
+- **A software shadow stack that works like Intel CET's** checks every return exactly (M5d): it must go back where its call came from, with no fallback to a table. It follows `longjmp`, contexts and coroutines, signals, `vfork`, threads and C++ exceptions.
 - **Every glibc from 2.28 to 2.44** is tested in 29 distribution releases, with every test suite (M5e, [docs/compat.md](docs/compat.md)).
 - **Code addresses passed to and from the kernel follow fixed rules:** signal handlers, signal return, rseq critical sections and the vDSO ([docs/syscalls.md](docs/syscalls.md) §0). Programs can unwind out of signal handlers.
 - **Child programs are followed through `exec`** (`system`, `popen`, `posix_spawn`, scripts) when the store has them; others run as they are.
 - **`/proc/self/exe`** names the program.
 - **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT and Node.js 18 and later (V8). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
-Next: a software shadow stack that works like CET's, with strict returns and no table fallback (M5d). Then on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
+Next: on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
 
 **Security status: a research prototype, not for production use yet.**
 - **Coarse-grained:** it enforces the coarse-grained BinCFI policy, as in the paper.

@@ -156,7 +156,7 @@ def test_run_scripts_and_relative_programs(cfi_runtime, tmp_path):
     runs unprotected."""
     sh = Path(os.path.realpath("/bin/sh"))
     cfi_runtime.put(sh)
-    cfi_runtime.put_dependencies(sh)
+    cfi_runtime.put_dependencies(sh, deploy.default_manifest())  # NSS: bash looks the user up at start-up
     _script(tmp_path / "s.sh", b"""#!/bin/sh
 echo "args: $0 $*"
 while read -r line; do case "$line" in *"$LDR"*) echo protected; break;; esac; done < /proc/$$/maps

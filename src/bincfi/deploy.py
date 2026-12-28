@@ -279,24 +279,50 @@ def install_apt_hook(bincfi: Path, hook: Path = APT_HOOK) -> Path:
     return hook
 
 
+class TraceError(OSError):
+    """The system's loader could not list the modules a program needs."""
+
+
+# A module in the loader's trace: `NAME => PATH (0x...)`, or `PATH (0x...)` for one loaded by
+# its path (LD_PRELOAD, /etc/ld.so.preload, a needed name with a slash). The vDSO has no path.
+TRACED = re.compile(r"(?:(.+) => )?(.*/.*) \(0x[0-9a-f]+\)")
+TRACED_MISSING = re.compile(r"(.+) => not found")
+
+
 def dependencies(program: Path, loader: Path = SYSTEM_LOADER) -> list[tuple[str, Path | None]]:
     """The modules the loader would load for `program`, as (name, resolved path or None if not
     found), from the loader's trace mode, as ldd does (it maps them without running any of
     their code; unlike `ld.so --list` it reports a missing library instead of failing). The
-    loader is run directly, never the program's own interpreter. LD_LIBRARY_PATH and
-    LD_PRELOAD count, as they will when the program runs. The vDSO and the loader itself are
-    left out."""
+    loader is run directly, never the program's own interpreter. LD_LIBRARY_PATH, LD_PRELOAD
+    and /etc/ld.so.preload count, as they will when the program runs (docs/cases.md DEP-14).
+    The vDSO and the loader itself are left out. A static program needs none. TraceError if the
+    loader fails: an empty answer would read as "needs nothing"."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("BINCFI_")}
     env["LD_TRACE_LOADED_OBJECTS"] = "1"
-    out = subprocess.run([str(loader), str(program)], capture_output=True, text=True, timeout=60, env=env)
-    deps = []
-    for line in out.stdout.splitlines():
-        line = line.strip()
-        if m := re.match(r"(\S+) => not found", line):
-            deps.append((m.group(1), None))
-        elif m := re.match(r"(\S+) => (\S+) \(0x[0-9a-f]+\)", line):
-            deps.append((m.group(1), Path(m.group(2))))
+    # By its whole path: the loader searches the library path for a name without a slash (DEP-13).
+    path = Path(program).absolute()
+    out = subprocess.run([str(loader), str(path)], capture_output=True, text=True, timeout=60, env=env)
+    if out.returncode:
+        if _is_static(path):  # the loader crashes on one that is not PIE (glibc 2.32 and later, RHEL 8's)
+            return []
+        why = out.stderr.strip().splitlines()
+        raise TraceError(f"{loader} could not list what {path} needs: {why[-1] if why else f'exit status {out.returncode}'}")
+    itself = os.path.realpath(loader)
+    deps: list[tuple[str, Path | None]] = []
+    for line in map(str.strip, out.stdout.splitlines()):
+        if m := TRACED_MISSING.fullmatch(line):
+            deps.append((m[1], None))
+        elif (m := TRACED.fullmatch(line)) and os.path.realpath(m[2]) != itself:
+            deps.append((m[1] or os.path.basename(m[2]), Path(m[2]).absolute()))
     return deps
+
+
+def _is_static(path: Path) -> bool:
+    try:
+        image = ElfImage.from_path(path)
+    except (OSError, UnsupportedBinary, ValueError):
+        return False
+    return image.interp is None and not image.dynamic_tags
 
 
 @dataclass
@@ -437,12 +463,12 @@ def read_manifest(spec: str | Path) -> list[Path]:
     """A dlopen manifest, from a file or by the name of a built-in one (`perl`, `python3`,
     `binutils`, `gconv`): one module per line, a path or a glob pattern (`**` recurses); `#` starts a
     comment. In a file of your own, a line that matches nothing is an error; in a built-in
-    manifest it only means the software is not installed."""
-    path = Path(spec)
-    if path.is_file():
-        text, strict = path.read_text(), True
-    elif (builtin := builtin_manifests().get(str(spec))) is not None:
+    manifest it only means the software is not installed. A built-in name is that manifest even
+    where a file has the name: /usr/bin has a `python3` and a `perl` (DEP-13; `./perl` is the file)."""
+    if (builtin := builtin_manifests().get(str(spec))) is not None:
         text, strict = builtin, False
+    elif Path(spec).is_file():
+        text, strict = Path(spec).read_text(), True
     else:
         names = ", ".join(sorted(builtin_manifests()))
         raise ValueError(f"{spec}: no such manifest file or built-in manifest ({names})")
@@ -517,6 +543,7 @@ def prewarm_modules(
     memory: discover_mod.Memory | None = None,
     children: bool = False,
     left_out: dict[str, str] | None = None,
+    untraced: dict[str, str] | None = None,
 ) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
@@ -531,7 +558,8 @@ def prewarm_modules(
     realpath (or `?name`) -> why, for each module only discovery brought in (docs/cases.md
     DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
     is left out, and so is what only it would bring in. `memory`: what discovery read in
-    modules before (discover.Memory).
+    modules before (discover.Memory). `untraced` is filled with realpath -> error for each module
+    whose needs the loader could not list; without it, that raises TraceError.
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
@@ -551,7 +579,15 @@ def prewarm_modules(
         new = []
         if skip and skipped(top.name, top, os.path.realpath(top)):
             return new
-        for name, path in [(top.name, top if top.exists() else None), *(dependencies(top) if top.exists() else [])]:
+        needs = []
+        if top.exists():
+            try:
+                needs = dependencies(top)
+            except TraceError as exc:
+                if untraced is None:
+                    raise
+                untraced[os.path.realpath(top)] = str(exc)
+        for name, path in [(top.name, top if top.exists() else None), *needs]:
             key = os.path.realpath(path) if path is not None else f"?{name}"
             if key in out or (skip and skipped(name, path, key)):
                 continue
@@ -915,12 +951,13 @@ def prewarm(
     pending: dict[str, list[PrewarmEntry]] = {}
     excluded = {os.path.realpath(p) for p in exclude}
     found: dict[str, str] = {}
+    untraced: dict[str, str] = {}
     memory = discover_mod.Memory(store.discovery_path(root) if discover else None)
     try:
         with display.ticking():
             modules = prewarm_modules(
                 programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display, memory=memory,
-                children=children, left_out=left_out,
+                children=children, left_out=left_out, untraced=untraced,
             )
     finally:  # stopped half-way too: what was read stays read
         if root.is_dir() or not dry_run:
@@ -953,6 +990,11 @@ def prewarm(
         pending.setdefault(bid, []).append(entry)
     if "?" in found:  # discovery's limit: reported once, as a module it could not take
         entries.append(PrewarmEntry("(discovery)", None, "not found", error=found["?"], found=found["?"]))
+    # What such a module needs may be missing from the store: said, beside its own entry (DEP-13).
+    failed = {os.path.realpath(e.path) for e in entries if e.path is not None and e.status == "failed"}
+    for real, error in untraced.items():
+        if real not in failed:
+            entries.append(PrewarmEntry(os.path.basename(real), Path(real), "failed", error=error, found=found.get(real, "")))
     for e in entries:
         if progress and (e.status != "rewritten" or dry_run):
             progress(e)
