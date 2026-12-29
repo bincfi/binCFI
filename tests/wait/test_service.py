@@ -20,7 +20,7 @@ from bincfi import store
 from bincfi.daemon import protocol as P
 from bincfi.rewrite.sites import RewrittenModule
 from tests.wait import client
-from tests.wait.conftest import BINCFI, Service, clean_env, jobs_done, system_lib
+from tests.wait.conftest import BINCFI, Service, clean_env, jobs_done, need_sudo, system_lib
 
 SMALL = "libz.so.1"  # rewritten in under a second
 MEDIUM = "libsqlite3.so.0"  # several seconds: time to act while its job runs
@@ -202,6 +202,9 @@ def test_service_killed_mid_job(service):
     service.wait_for(lambda: service.events("job"))
     job_pid = service.events("job")[0]["pid"]
     bid = store.read_build_id(lib)
+    # held from before the job is logged: the service takes it and the job inherits it, so a
+    # service killed right after the fork leaves no moment without it (seen in ubuntu22.04's root)
+    assert store.locked(store.lock_path(service.root, bid)), "the job is logged before its lock is held"
     service.kill(signal.SIGKILL)
     data, _ = P.receive(s)
     while data:  # ACCEPTED, maybe PROGRESS, then the end of the connection
@@ -212,6 +215,35 @@ def test_service_killed_mid_job(service):
     copy = store.lookup(service.root, lib)
     assert copy is not None and not store.outdated(copy)
     assert not store.failure(service.root, bid)
+
+
+def test_lock_held_from_the_fork(wait_dir):
+    """A service killed right after it forks a job leaves no moment without the module's lock:
+    the service takes it before the fork and the job inherits it. Before, the job took it
+    itself, after reporting its dependencies, and a client whose service died in between was
+    denied while the job went on (ubuntu22.04's root). strace holds the job at its first
+    system call of its own, setsid, for 3 s."""
+    if not shutil.which("strace"):
+        pytest.skip("needs strace")
+    lib = system_lib(MEDIUM)
+    bid = store.read_build_id(lib)
+    hold = ("strace", "-f", "-qq", "-o", "/dev/null", "--seccomp-bpf", "-e", "trace=setsid",
+            "-e", "inject=setsid:delay_enter=3000000")
+    svc = Service(wait_dir / "store", str(wait_dir / "s.sock"), "--no-prefetch", prefix=hold)
+    svc.start()
+    try:
+        s = client.connect(svc.sock)
+        client.send_request(s, lib, svc.root)
+        job = svc.wait_for(lambda: svc.events("job"))[0]
+        assert store.locked(store.lock_path(svc.root, bid)), "the job is logged before its lock is held"
+        svc.kill(signal.SIGKILL)  # the service; strace goes on holding the job
+        assert store.locked(store.lock_path(svc.root, bid)), "the lock went with the service"
+        assert os.path.exists(f"/proc/{job['pid']}")
+        jobs_done(svc.root, 180)
+        copy = store.lookup(svc.root, lib)
+        assert copy is not None and not store.outdated(copy)
+    finally:
+        svc.stop()
 
 
 def test_job_killed_is_not_a_failure(service):
@@ -257,8 +289,7 @@ def test_stop_while_waiting(service, abort):
 
 def test_refuses_another_uid(service):
     """The service answers only its own user (SO_PEERCRED), even through an open socket."""
-    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
-        pytest.skip("needs sudo -n")
+    need_sudo()
     d = Path(service.sock).parent
     os.chmod(d, 0o755)
     os.chmod(service.sock, 0o666)

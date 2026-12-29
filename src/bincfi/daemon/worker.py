@@ -5,9 +5,10 @@ stopping at any time").
 A job is not tied to the service's life. It runs in a session of its own, with no death signal,
 and keeps only its own descriptors: the original's, received from the requesting process, and
 the pipe it reports on. So a service that is killed, crashes or restarts loses nothing: the job
-finishes and its copy lands in the store. It holds the module's lock (store.module_lock) from
-its start to its end, which is how a waiting process and the next service see that it still
-works. It enforces its own limits, since no one may be left to stop it: RLIMIT_AS (the memory
+finishes and its copy lands in the store. It holds the module's lock from before its start to
+its end (the service takes it and the job inherits it: store.take_module_lock), which is how a
+waiting process and the next service see that it still works; if another writer held it, the
+job waits for it (store.module_lock). It enforces its own limits, since no one may be left to stop it: RLIMIT_AS (the memory
 estimate times 4, at least 4 GiB) and a wall-clock alarm (ten times the expected time, at least
 10 minutes).
 
@@ -29,6 +30,7 @@ alarm, short of memory or of disk space writes none: the next request tries agai
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -84,8 +86,8 @@ def _read_all(fd: int, size: int) -> bytes:
 
 
 def run(fd: int, wfd: int, root: Path, build_id: str, name: str, estimate: int, code: int,
-        options: dict, prefetch: bool) -> None:
-    """The job, in the child just forked. Never returns."""
+        options: dict, prefetch: bool, lock: int | None = None) -> None:
+    """The job, in the child just forked; `lock` holds the module's lock, or None. Never returns."""
     status = RESULT_EXIT["INTERNAL"]
     try:
         os.setsid()
@@ -97,7 +99,9 @@ def run(fd: int, wfd: int, root: Path, build_id: str, name: str, estimate: int, 
         # Descriptors 0-2 go to /dev/null (an `as` message is in the exception); every other
         # one but ours is closed: the listening socket, the service's locks, other requests.
         fd, wfd = os.dup(fd) if fd < 3 else fd, os.dup(wfd) if wfd < 3 else wfd
-        _keep_only({fd, wfd})
+        if lock is not None and lock < 3:
+            lock = os.dup(lock)  # the same open file: the lock stays
+        _keep_only({fd, wfd} | ({lock} if lock is not None else set()))
         null = os.open("/dev/null", os.O_RDWR)
         for i in range(3):
             os.dup2(null, i)
@@ -110,7 +114,7 @@ def run(fd: int, wfd: int, root: Path, build_id: str, name: str, estimate: int, 
             Path("/proc/self/oom_score_adj").write_text("1000")  # the first the OOM killer takes
         except OSError:
             pass
-        status = _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch)
+        status = _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch, lock)
     except BaseException:
         pass
     os._exit(status)
@@ -126,7 +130,7 @@ def _alarm(signum, frame):
     raise _Alarm()
 
 
-def _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch) -> int:
+def _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch, lock=None) -> int:
     def say(obj) -> None:
         try:
             os.write(wfd, (json.dumps(obj) + "\n").encode())
@@ -154,7 +158,9 @@ def _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch) -> in
             say({"stage": what, "share": share})
 
     try:
-        with store.module_lock(root, build_id, waiting=lambda: stage("waiting", 0.0)):
+        held = (contextlib.nullcontext(True) if lock is not None
+                else store.module_lock(root, build_id, waiting=lambda: stage("waiting", 0.0)))
+        with held:
             dst = store.lookup_id(root, build_id)
             if dst is not None and not store.outdated(dst):  # published while it waited
                 say({"done": str(dst)})

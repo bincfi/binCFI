@@ -334,12 +334,18 @@ class Service:
     def _start(self, job: Job) -> None:
         r, w = os.pipe2(os.O_CLOEXEC)
         job.inherited = deploy.resident(os.getpid())
+        # The module's lock, taken here and inherited: a service killed right after the fork
+        # leaves no moment without it, so a waiting process sees the job (None: another writer
+        # holds it, and the job waits for it).
+        lock = store.take_module_lock(self.root, job.build_id)
         pid = os.fork()
         if pid == 0:  # the job: never returns
             signal.set_wakeup_fd(-1)
             os.close(r)
             worker.run(job.fd, w, self.root, job.build_id, job.name, job.estimate, job.code, self.options,
-                       job.prefetch)
+                       job.prefetch, lock)
+        if lock is not None:
+            os.close(lock)
         os.close(w)
         os.set_blocking(r, False)
         job.pid, job.reader, job.started, job.stage = pid, r, time.monotonic(), "starting"

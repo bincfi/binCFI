@@ -263,6 +263,25 @@ def module_lock(root: str | os.PathLike, build_id: str, wait: bool = True, waiti
         os.close(fd)
 
 
+def take_module_lock(root: str | os.PathLike, build_id: str) -> int | None:
+    """The module's lock taken without waiting, as a descriptor that holds it, or None if
+    another process holds it (or the lock file cannot be made). bincfid takes it before it forks
+    a job, and the job inherits it: a flock belongs to the open file, so it is held without a
+    gap from before the job exists to its end, whenever the service dies."""
+    try:
+        p = lock_path(root, build_id)
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
 def locked(path: Path) -> bool:
     """Whether some process holds the lock file `path`."""
     try:

@@ -25,9 +25,9 @@ import pytest
 from bincfi import store
 from bincfi.daemon import protocol as P
 from tests.conftest import SYSTEM_LIBC
-from tests.system import GLIBC_COMPANIONS
+from tests.system import GLIBC_COMPANIONS, system_prog
 from tests.wait import client
-from tests.wait.conftest import Service, clean_env, jobs_done, system_lib
+from tests.wait.conftest import Service, clean_env, jobs_done, need_sudo, system_lib
 from tests.wait.test_service import KCFI_LIB
 
 SYSTEM_LOADER = Path("/lib64/ld-linux-x86-64.so.2")
@@ -199,8 +199,9 @@ def without_binCFI(text: str) -> str:
 def test_empty_store_program(wrt):
     """ls from a store with libc only: its modules are made while it waits, and the output is
     the original's. A second run takes everything from the store and never connects."""
-    want = original(["/usr/bin/ls", "-d", "/", "/tmp"])
-    got = wrt.run(["/usr/bin/ls", "-d", "/", "/tmp"])
+    ls = str(system_prog("ls"))  # /bin/ls where /usr is not merged (Debian 11)
+    want = original([ls, "-d", "/", "/tmp"])
+    got = wrt.run([ls, "-d", "/", "/tmp"])
     assert got.returncode == 0, got.stderr
     assert got.stdout == want.stdout
     assert not binCFI_lines(got.stderr), got.stderr
@@ -211,7 +212,7 @@ def test_empty_store_program(wrt):
         pytest.skip("needs strace for the second half")
     trace = wrt.dir / "trace"
     again = subprocess.run(["strace", "-f", "-qq", "-e", "trace=connect", "-o", str(trace), str(wrt.rt.loader),
-                            "/usr/bin/ls", "-d", "/", "/tmp"], env=wrt.env(), capture_output=True, text=True, timeout=60)
+                            ls, "-d", "/", "/tmp"], env=wrt.env(), capture_output=True, text=True, timeout=60)
     assert again.returncode == 0 and again.stdout == want.stdout
     assert len(wrt.requests()) == before
     assert wrt.sock not in trace.read_text(), "a store hit connected to bincfid"
@@ -319,7 +320,10 @@ def test_exec_children(wrt):
     assert got.stdout == want.stdout
     assert not binCFI_lines(got.stderr), got.stderr
     kinds = {(Path(e["name"]).name, e["kind"]) for e in wrt.requests()}
-    assert ("ls", "exec") in kinds and ("date", "exec") in kinds, kinds
+    # one file for both where coreutils is a multi-call binary (uutils, Ubuntu 26.04): date's
+    # exec then finds the copy made for ls
+    one = store.read_build_id(shutil.which("ls", path=clean_env()["PATH"])) == store.read_build_id("/bin/date")
+    assert ("ls", "exec") in kinds and (one or ("date", "exec") in kinds), kinds
 
 
 def test_static_program(wrt, assemble):
@@ -464,8 +468,7 @@ def test_refuses_bad_replies(wrt_down, progs, bad):
     elif bad == "not-elf":
         target.write_text("junk\n")
     else:
-        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
-            pytest.skip("needs sudo -n")
+        need_sudo()
         os.chmod(w.dir, 0o755)
         shutil.copy2(other, w.dir / "src")
         os.chmod(w.dir / "src", 0o644)
@@ -484,8 +487,7 @@ def test_refuses_bad_replies(wrt_down, progs, bad):
 
 
 def test_refuses_a_service_of_another_user(wrt_down, progs):
-    if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
-        pytest.skip("needs sudo -n")
+    need_sudo()
     w = wrt_down
     w.own(progs["dl"])
     os.chmod(w.dir, 0o777)
@@ -513,8 +515,11 @@ def test_setgid_program_makes_no_request(wrt, cfi_runtime, progs):
     from bincfi.rewrite.rewriter import rewrite
 
     rewrite(progs["needs"], exe, interp=str(cfi_runtime.short_loader))
-    os.chown(exe, -1, groups[0])
-    os.chmod(exe, 0o2755)
+    try:
+        os.chown(exe, -1, groups[0])
+        os.chmod(exe, 0o2755)
+    except OSError:  # a group not mapped here (a distribution root maps only uid 0)
+        pytest.skip("cannot make a setgid file here")
     if not os.stat(exe).st_mode & stat.S_ISGID:
         pytest.skip("cannot make a setgid file here")
     subprocess.run([str(exe)], env=wrt.env(), capture_output=True, timeout=60)
@@ -571,10 +576,10 @@ def test_default_socket_agrees(cfi_runtime, wait_dir, progs):
         assert "serves" in line, line
         if not os.path.isdir(f"/run/user/{os.getuid()}"):
             assert f"on {w.root}/tmp/bincfid.sock" in line, line
-        got = subprocess.run([str(w.rt.loader), str(progs["dl"]), "libbz2.so.1.0"], capture_output=True, text=True,
+        got = subprocess.run([str(w.rt.loader), str(progs["dl"]), SLOW], capture_output=True, text=True,
                              timeout=120, env={**env, "BINCFI_UNINSTRUMENTED": "wait", "BINCFI_STORE": str(w.root),
                                                "BINCFI_LOG": "stderr"})
-        assert got.returncode == 0 and got.stdout == "libbz2.so.1.0: loaded\n", got.stderr
+        assert got.returncode == 0 and got.stdout == f"{SLOW}: loaded\n", got.stderr
     finally:
         proc.terminate()
         proc.wait(30)

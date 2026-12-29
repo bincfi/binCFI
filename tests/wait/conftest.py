@@ -30,13 +30,14 @@ def clean_env(**extra: str) -> dict[str, str]:
 class Service:
     """`bincfi daemon run` on `root`, listening on `sock`."""
 
-    def __init__(self, root: Path, sock: str, *options: str):
-        self.root, self.sock, self.options = root, sock, options
+    def __init__(self, root: Path, sock: str, *options: str, prefix: tuple[str, ...] = ()):
+        """`prefix`: a command the service runs under (strace)."""
+        self.root, self.sock, self.options, self.prefix = root, sock, options, prefix
         self.proc: subprocess.Popen | None = None
 
     def start(self, *extra: str) -> Service:
         self.proc = subprocess.Popen(
-            [str(BINCFI), "daemon", "run", "--store", str(self.root), "--socket", self.sock, *self.options, *extra],
+            [*self.prefix, str(BINCFI), "daemon", "run", "--store", str(self.root), "--socket", self.sock, *self.options, *extra],
             stderr=subprocess.PIPE, text=True, env=clean_env(), start_new_session=True)
         line = self.proc.stderr.readline()
         assert "serves" in line, f"bincfid did not start: {line}{self.proc.stderr.read() if self.proc.poll() is not None else ''}"
@@ -72,16 +73,27 @@ class Service:
     def stop(self) -> int | None:
         if self.proc is None or self.proc.poll() is not None:
             return self.proc.returncode if self.proc else None
-        self.proc.send_signal(signal.SIGTERM)
+        pid = self.service_pid
+        if pid:
+            os.kill(pid, signal.SIGTERM)
         try:
             return self.proc.wait(30)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             return self.proc.wait()
 
+    @property
+    def service_pid(self) -> int | None:
+        """The service's own pid: under a prefix, not the prefix's."""
+        if not self.prefix:
+            return self.proc.pid
+        from bincfi.daemon.listener import running_pid
+
+        return running_pid(self.sock)
+
     def kill(self, sig: int = signal.SIGKILL) -> None:
-        os.kill(self.proc.pid, sig)
-        if sig in (signal.SIGKILL, signal.SIGTERM):
+        os.kill(self.service_pid, sig)
+        if sig in (signal.SIGKILL, signal.SIGTERM) and not self.prefix:  # strace stays while it traces a job
             self.proc.wait(30)
 
 
@@ -113,6 +125,17 @@ def service(wait_dir):
     s.start()
     yield s
     s.stop()
+
+
+def need_sudo() -> None:
+    """Skip unless `sudo -n` works (another user's process; not in a distribution root, where
+    only uid 0 is mapped and sudo may not be installed)."""
+    try:
+        ok = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if not ok:
+        pytest.skip("needs sudo -n")
 
 
 def system_lib(name: str) -> str:
