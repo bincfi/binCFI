@@ -196,7 +196,7 @@ For each module it takes (the programs, their libraries, and each module found t
 - **Programs next to a program you name**, when its data names them by a bare name: tshark starts `dumpcap`, git starts `less` and `gpg`. Only the programs on the command line get this, so it doesn't spread across `/usr/bin`, and only those that import a function that starts programs: `ls` holds "ex" and "su" too, as color codes.
 - **Manifests:**
   - The default manifest: what glibc loads itself (the NSS modules named in `/etc/nsswitch.conf`, and libgcc_s).
-  - Each built-in manifest whose software is loaded: `perl` when libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
+  - Each built-in manifest whose software is loaded: `perl` when perl or libperl is, `python3` for python3 or libpython3, `binutils` for libbfd, `gconv` (glibc's character set converters) for libc.
   - Your own files with `--manifest FILE`, one path or glob per line. For a file called like a built-in manifest, write `./perl`.
 
 It never takes a whole system directory, because every program would get all of it. Those are `/`, `/usr/bin`, `/usr/lib`, the library directories, `/etc`, `/opt`, `/tmp` and home directories. It skips directories under `/proc`, `/sys`, `/dev` or `/run`, and directories with more than 2000 entries.
