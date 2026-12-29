@@ -195,6 +195,11 @@ def cmd_store(args: argparse.Namespace) -> int:
     from bincfi.rewrite.emit import RewriteError
 
     root = store_root(args)
+    if args.action in STORE_MAINTENANCE:
+        return STORE_MAINTENANCE[args.action](args, root)
+    if not args.files:
+        print(f"bincfi: store {args.action}: name at least one file", file=sys.stderr)
+        return 2
     status = 0
     for f in args.files:
         try:
@@ -218,6 +223,104 @@ def cmd_store(args: argparse.Namespace) -> int:
             print(f"bincfi: {f}: {exc}", file=sys.stderr)
             status = 2
     return status
+
+
+def _store_ls(args: argparse.Namespace, root: Path) -> int:
+    """Every copy of this format: build-id, size, what it was made from, whether it is current."""
+    from bincfi import store
+
+    n = 0
+    for bid, copy in store.copies(root):
+        n += 1
+        meta = store.read_meta(root, bid)
+        old = store.outdated(copy)
+        paths = ", ".join(meta.get("paths", [])) or "(made before meta was kept)"
+        print(f"{bid}  {copy.stat().st_size >> 10:>8} KiB  {paths}" + (f"  [outdated: {old}]" if old else ""))
+    failed = sorted((root / store.FAILED_DIR).iterdir()) if (root / store.FAILED_DIR).is_dir() else []
+    for f in failed:
+        why = store.failure(root, f.name)
+        if why is not None:
+            print(f"{f.name}  failed: {why}")
+    print(f"{n} copies in {root / store.FORMAT_DIR}", file=sys.stderr)
+    return 0
+
+
+def _store_verify(args: argparse.Namespace, root: Path) -> int:
+    """Each copy (all, or those of the files named) against its meta: the header checks the
+    loader makes, and the sha256 recorded when it was made (a copy changed since then)."""
+    from bincfi import store
+
+    wanted = None
+    if args.files:
+        wanted = set()
+        for f in args.files:
+            bid = store.read_build_id(f) if Path(f).exists() else str(f)
+            wanted.add(bid)
+    listed = [(b, c) for b, c in store.copies(root) if wanted is None or b in wanted]
+    bad = 0
+    display = Progress()
+    with display.ticking():
+        for n, (bid, copy) in enumerate(listed, 1):
+            display.finding("verifying copies", f"{n}/{len(listed)}", copy.name[:12])
+            why = ""
+            try:
+                store.verify_copy(copy, bid)
+                want = store.read_meta(root, bid).get("copy", {}).get("sha256")
+                if want and store.sha256_file(copy) != want:
+                    why = "changed since it was made (sha256 differs from meta)"
+            except (store.CopyError, OSError) as exc:
+                why = str(exc)
+            if why:
+                display.print(f"{copy}: {why}", file=sys.stdout)
+                bad += 1
+    display.close()
+    print(f"{len(listed)} copies verified, {bad} bad" + ("" if not bad else ": `bincfi store forget BUILD-ID` removes one"),
+          file=sys.stderr)
+    return 1 if bad else 0
+
+
+def _store_gc(args: argparse.Namespace, root: Path) -> int:
+    from bincfi import store
+
+    if store.service_running(root):
+        print(f"bincfi: store gc: bincfid serves {root}; stop it first (bincfi daemon stop)", file=sys.stderr)
+        return 2
+    display = Progress()
+    with display.ticking():
+        gone = store.gc(root, dry_run=args.dry_run, progress=display.finding)
+    display.close()
+    for path, why in gone:
+        print(f"{'would remove' if args.dry_run else 'removed'} {path}: {why}")
+    print(f"{len(gone)} {'to remove' if args.dry_run else 'removed'}", file=sys.stderr)
+    return 0
+
+
+def _store_forget(args: argparse.Namespace, root: Path) -> int:
+    """Remove the copy, meta and failure entry of each module named (a file, or a build-id):
+    the next use rewrites it again (a failure that bincfid remembers is tried again)."""
+    from bincfi import store
+
+    if not args.files:
+        print("bincfi: store forget: name a file or a build-id", file=sys.stderr)
+        return 2
+    status = 0
+    for f in args.files:
+        bid = store.read_build_id(f) if Path(f).exists() else str(f)
+        try:
+            gone = store.forget(root, bid) if bid else []
+        except ValueError:
+            gone = []
+        if not bid:
+            print(f"bincfi: {f}: no build-id", file=sys.stderr)
+            status = 2
+        elif not gone:
+            print(f"{f}: nothing in the store")
+        for p in gone:
+            print(f"{f}: removed {p}")
+    return status
+
+
+STORE_MAINTENANCE = {"ls": _store_ls, "verify": _store_verify, "gc": _store_gc, "forget": _store_forget}
 
 
 def cmd_sites(args: argparse.Namespace) -> int:
@@ -539,9 +642,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("store", help="put rewritten modules in the store, or look them up")
-    p.add_argument("action", choices=("put", "path"))
-    p.add_argument("files", nargs="+", type=Path)
+    p = sub.add_parser(
+        "store",
+        help="put rewritten modules in the store, look them up, list, verify, clean or forget them",
+        description="put FILE...: rewrite into the store; path FILE...: the store copy; ls: every copy and failure; "
+        "verify [FILE|BUILD-ID...]: header checks and the sha256 meta recorded; gc [-n]: other formats, copies whose "
+        "originals are gone, stale entries (not while bincfid runs); forget FILE|BUILD-ID...: remove a copy, its meta "
+        "and its failure entry",
+    )
+    p.add_argument("action", choices=("put", "path", "ls", "verify", "gc", "forget"))
+    p.add_argument("files", nargs="*", type=Path)
+    p.add_argument("-n", "--dry-run", action="store_true", help="gc: only say what it would remove")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("--force", action="store_true", help="rewrite even if the store has a copy")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
