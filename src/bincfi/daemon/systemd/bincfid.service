@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# bincfid, started by its socket. Written by `bincfi daemon enable`.
+# KillMode=process: stopping the service leaves its rewrite jobs running; each finishes and
+# puts its copy in the store (docs/design.md, M6, "The service stopping at any time").
+[Unit]
+Description=binCFI rewriting service (wait mode)
+Documentation=https://bincfi.dev/usage/
+Requires=bincfid.socket
+After=bincfid.socket
+
+[Service]
+Type=simple
+ExecStart=@BINCFI@ daemon run @ARGS@
+KillMode=process
+Restart=on-failure
+TimeoutStopSec=30

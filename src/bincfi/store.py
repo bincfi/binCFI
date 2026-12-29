@@ -440,11 +440,12 @@ def relax(root: str | os.PathLike, build_id: str) -> Path | None:
     from bincfi.rewrite.sites import RewrittenModule
 
     dst = path_for(root, build_id)
-    if not dst.is_file():
-        return None
-    module = RewrittenModule.from_path(dst)
-    data = module.with_relaxed(set(read_overrides(root, build_id)))
-    atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
+    with module_lock(root, build_id):  # a writer of the copy, as `put` (bincfid, prewarm)
+        if not dst.is_file():
+            return None
+        module = RewrittenModule.from_path(dst)
+        data = module.with_relaxed(set(read_overrides(root, build_id)))
+        atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
     return dst
 
 
@@ -467,38 +468,70 @@ def copies(root: str | os.PathLike):
 def read_build_id(path: str | os.PathLike) -> str | None:
     """The GNU build-id of an ELF file, from its program headers' notes, or None; cheap (a few
     reads), for scanning many files (`gc`, `refresh`)."""
-    import struct
-
     try:
-        with open(path, "rb") as f:
-            eh = f.read(64)
-            if len(eh) < 64 or eh[:4] != b"\x7fELF" or eh[4] != 2 or eh[5] != 1:
-                return None
-            phoff, = struct.unpack_from("<Q", eh, 32)
-            phentsize, phnum = struct.unpack_from("<HH", eh, 54)
-            if phentsize != 56 or not 0 < phnum <= 64:
-                return None
-            f.seek(phoff)
-            ph = f.read(56 * phnum)
-            for i in range(phnum):
-                ptype, _, off, _, _, filesz = struct.unpack_from("<IIQQQQ", ph, i * 56)
-                if ptype != 4 or filesz > 4096:  # PT_NOTE
-                    continue
-                f.seek(off)
-                notes = f.read(filesz)
-                q = 0
-                while q + 12 <= len(notes):
-                    namesz, descsz, ntype = struct.unpack_from("<III", notes, q)
-                    name = q + 12
-                    desc = name + ((namesz + 3) & ~3)
-                    if desc + descsz > len(notes):
-                        break
-                    if ntype == 3 and notes[name : name + namesz] == b"GNU\0":
-                        return notes[desc : desc + descsz].hex()
-                    q = desc + ((descsz + 3) & ~3)
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError:
         return None
-    return None
+    try:
+        return elf_facts(fd)[0]
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def elf_facts(fd: int) -> tuple[str | None, int]:
+    """(build-id or None, bytes of code) of the x86-64 ELF file open at `fd`, by `pread` only
+    (the descriptor bincfid receives shares its offset with the requesting ld.so). Code: the
+    executable sections, else the executable segments, as ElfImage.code_ranges (what the
+    rewriter's time and memory grow with: deploy.rewrite_memory_for). (None, 0) for a file
+    that is not a 64-bit little-endian ELF."""
+    return _elf_facts(lambda n, off: os.pread(fd, n, off))
+
+
+def elf_facts_of(data: bytes) -> tuple[str | None, int]:
+    """elf_facts of a file's bytes."""
+    return _elf_facts(lambda n, off: data[off : off + n])
+
+
+def _elf_facts(pread) -> tuple[str | None, int]:
+    import struct
+
+    eh = pread(64, 0)
+    if len(eh) < 64 or eh[:4] != b"\x7fELF" or eh[4] != 2 or eh[5] != 1:
+        return None, 0
+    phoff, shoff = struct.unpack_from("<QQ", eh, 32)
+    phentsize, phnum, shentsize, shnum = struct.unpack_from("<HHHH", eh, 54)
+    bid, code = None, 0
+    ph = pread(56 * phnum, phoff) if phentsize == 56 and 0 < phnum <= 64 else b""
+    for i in range(len(ph) // 56):
+        ptype, flags, off, _, _, filesz = struct.unpack_from("<IIQQQQ", ph, i * 56)
+        if ptype == 1 and flags & 1:  # PT_LOAD, PF_X
+            code += filesz
+        if ptype != 4 or filesz > 4096 or bid is not None:  # PT_NOTE
+            continue
+        notes = pread(filesz, off)
+        q = 0
+        while q + 12 <= len(notes):
+            namesz, descsz, ntype = struct.unpack_from("<III", notes, q)
+            name = q + 12
+            desc = name + ((namesz + 3) & ~3)
+            if desc + descsz > len(notes):
+                break
+            if ntype == 3 and notes[name : name + namesz] == b"GNU\0":
+                bid = notes[desc : desc + descsz].hex()
+                break
+            q = desc + ((descsz + 3) & ~3)
+    if shentsize == 64 and 0 < shnum <= 1 << 16 and shoff:
+        sh = pread(64 * shnum, shoff)
+        secs = 0
+        for i in range(len(sh) // 64):
+            _, stype, sflags, _, _, size = struct.unpack_from("<IIQQQQ", sh, i * 64)
+            if stype != 8 and sflags & 0x6 == 0x6:  # not NOBITS; SHF_ALLOC | SHF_EXECINSTR
+                secs += size
+        if secs:
+            code = secs
+    return bid, code
 
 
 def gc(root: str | os.PathLike, dry_run: bool = False, progress=None) -> list[tuple[Path, str]]:
@@ -559,7 +592,22 @@ def gc(root: str | os.PathLike, dry_run: bool = False, progress=None) -> list[tu
     for f in sorted((root / FAILED_DIR).iterdir()) if (root / FAILED_DIR).is_dir() else []:
         if failure(root, f.name) is None:
             drop(f, "written by another binCFI")
+    for t in abandoned(root):
+        drop(t, "an unfinished copy no process is writing")
+    for lk in sorted((root / LOCK_DIR).iterdir()) if (root / LOCK_DIR).is_dir() else []:
+        if not locked(lk):
+            drop(lk, "a lock file no process holds")
+    return out
+
+
+def abandoned(root: str | os.PathLike) -> list[Path]:
+    """Temporary files of copies whose writer is gone: its module's lock is free (every writer
+    of a copy holds it from before its temporary file exists until the rename). bincfid removes
+    these when it starts; lock files stay (one a process has opened but not yet locked would
+    then be another file than the one the next writer locks)."""
+    root = Path(root)
     base = root / FORMAT_DIR
+    out = []
     for t in sorted(base.glob("*/.*")) if base.is_dir() else []:
         bid = t.parent.name + t.name[1:].split(".", 1)[0]
         try:
@@ -567,8 +615,5 @@ def gc(root: str | os.PathLike, dry_run: bool = False, progress=None) -> list[tu
         except ValueError:
             held = False
         if not held:
-            drop(t, "an unfinished copy no process is writing")
-    for lk in sorted((root / LOCK_DIR).iterdir()) if (root / LOCK_DIR).is_dir() else []:
-        if not locked(lk):
-            drop(lk, "a lock file no process holds")
+            out.append(t)
     return out

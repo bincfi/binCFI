@@ -671,9 +671,14 @@ def rewrite_memory(path: Path) -> int:
     """Estimated peak memory of rewriting `path`: a base, a share per byte of the file and one
     per byte of code (the measurements at REWRITE_BASE, with a margin of 5 to 15%)."""
     try:
-        return REWRITE_BASE + REWRITE_PER_FILE_BYTE * path.stat().st_size + REWRITE_PER_CODE_BYTE * code_size(path)
+        return rewrite_memory_for(path.stat().st_size, code_size(path))
     except Exception:
         return REWRITE_MEMORY
+
+
+def rewrite_memory_for(file_size: int, code: int) -> int:
+    """rewrite_memory from the sizes (bincfid knows a module by a descriptor, not a path)."""
+    return REWRITE_BASE + REWRITE_PER_FILE_BYTE * file_size + REWRITE_PER_CODE_BYTE * code
 
 
 def rewrite_weight(path: Path) -> int:

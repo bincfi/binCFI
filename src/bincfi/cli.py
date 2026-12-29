@@ -721,6 +721,10 @@ def build_parser() -> argparse.ArgumentParser:
     from bincfi.jit import cli as jit_cli
 
     jit_cli.add_parser(sub)  # bincfi jit enable|disable|status (jit/cli.py)
+
+    from bincfi.daemon import cli as daemon_cli
+
+    daemon_cli.add_parser(sub)  # bincfi daemon run|start|stop|status|log|enable|disable (daemon/cli.py)
     return parser
 
 
