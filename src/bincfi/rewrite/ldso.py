@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bincfi import abi
+from bincfi.daemon import protocol
 from bincfi.analysis.module import Analysis
 from bincfi.disasm import Flow
 from bincfi.elf import ElfImage
@@ -102,6 +103,12 @@ def is_static_program(image: ElfImage) -> bool:
     return image.kind in ("exec", "pie") and image.interp is None and image.entry != 0 and not is_ldso(image)
 
 
+def runtime_defines(state_size: int = STATE_PAGES * PAGE) -> list[str]:
+    """rt.c's -D flags: the state's size, the format and interface versions (abi.py) and
+    bincfid's protocol (daemon/protocol.py)."""
+    return [f"-DSTATE_SIZE={state_size}", *abi.cflags(), *protocol.cflags()]
+
+
 @functools.lru_cache(maxsize=4)
 def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
     """rt.c (with jit.c, which it includes) compiled to assembly that can be pasted into a
@@ -115,8 +122,8 @@ def runtime_source(state_size: int = STATE_PAGES * PAGE) -> str:
         out = Path(tmp) / "rt.s"
         src.write_text(pkg.joinpath("rt.c").read_text())
         (Path(tmp) / "jit.c").write_text(pkg.joinpath("jit.c").read_text())  # rt.c includes it (JIT engines)
-        defines = [f"-DSTATE_SIZE={state_size}", *abi.cflags()]  # the format and interface versions (abi.py)
-        r = subprocess.run([gcc, *_cflags(gcc), *defines, "-S", "-o", out, src], capture_output=True, text=True)
+        (Path(tmp) / "waitc.c").write_text(pkg.joinpath("waitc.c").read_text())  # and it (wait mode)
+        r = subprocess.run([gcc, *_cflags(gcc), *runtime_defines(state_size), "-S", "-o", out, src], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeBuildError(f"compiling rt.c failed:\n{r.stderr}")
         text = out.read_text().splitlines()

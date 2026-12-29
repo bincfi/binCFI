@@ -89,10 +89,26 @@ The kernel enters user code only at signal delivery, signal return, an rseq abor
 
 | Call | What binCFI does |
 |---|---|
-| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f12/<2hex>/<rest>`; a copy whose header format or interface versions this loader does not serve is ignored with a message (docs/abi.md). If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
-| `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` exits 127 ("denied: not instrumented") **before** mapping; `warn` warns once per path; `quiet` says nothing. Since format 6 a mapped original faults at its first transfer to or from rewritten code. |
+| `openat` (`rt_openat`) | Real `openat` first. If the file is ELF, it reads the build-id and looks up `<store>/f<FORMAT>/<2hex>/<rest>`; a copy whose header format or interface versions this loader does not serve is ignored with a message (docs/abi.md). If a copy is found (regular file, owned by the user or root, not group- or other-writable, matching build-id in its binCFI header), it is `dup3`ed over the same fd: ld.so maps the rewritten copy while `l_name` keeps the original path. If not, the fd is recorded as *original*. While ld.so runs as the program, the first ELF it opens is the program, and its `/proc/self/fd/N` name is saved (§4). |
+| `mmap` (`rt_mmap`) | A mapping of a recorded fd registers the module in the GTT: a rewritten module with its tables, an original one as `K_ORIGINAL`. Mapping the writable segment also fills the module's link page (lookup routines, slot 32). Originals follow the mode: `deny` and `wait` exit 127 ("denied: not instrumented", in `wait` mode with the reason no copy could be had) **before** mapping; `warn` warns once per path; `quiet` says nothing. Since format 6 a mapped original faults at its first transfer to or from rewritten code. |
 | `munmap` (`rt_munmap`) | Real `munmap`, then the range is removed from the GTT (`dlclose`). |
 | `close` (`rt_close`) | The fd's record is dropped. |
+
+## 2a. Wait mode: asking `bincfid` (M6)
+
+`BINCFI_UNINSTRUMENTED=wait` (docs/design.md, M6). The loader makes these calls only on a store
+miss, a stale or refused store file, or a child without a copy; a store hit makes none of them.
+
+| Where | What binCFI does |
+|---|---|
+| `rt_openat`, after a miss | The real `openat` has succeeded and the file is an x86-64 ELF module with a build-id (otherwise nothing is asked: ld.so's own checks and errors, D1's transparency). `wait_copy` (waitc.c): `socket(AF_UNIX, SOCK_SEQPACKET\|SOCK_CLOEXEC\|SOCK_NONBLOCK)`, `connect` (retried on `EAGAIN`), `getsockopt(SO_PEERCRED)`: the service must run as `getuid()`; `sendmsg` with the original's fd (`SCM_RIGHTS`); then `ppoll` (250 ms) and `recvmsg(MSG_CMSG_CLOEXEC)` until `OK` or `FAIL`, retried on `EINTR`. The copy's fd goes through `store_open`'s checks (`check_copy`), then is `dup3`ed over ld.so's fd as a store hit is. On failure the fd is left as the real `openat` returned it, and the reason is kept for `rt_mmap`'s deny. The service reads the original with `pread` only, so ld.so's file offset is untouched. |
+| recovery | A broken connection, 30 s without a message, or `FAIL STOPPED`: look in the store again; while the module's lock (`<store>/tmp/lock/<build-id>`) is held, `openat` it and try `flock(LOCK_SH\|LOCK_NB)` each second (`nanosleep`); then one new `connect`. `BINCFI_WAIT_TIMEOUT` bounds the whole wait (`clock_gettime(CLOCK_MONOTONIC)`). |
+| progress | `write` to fd 2 only if it is a terminal (`ioctl(2, TCGETS)` when the wait begins, LDR-29), after 1 s of waiting, and only when the text changes; erased at the end. |
+| `static_main`, `exec_follow` | A main program or a child without a copy (`X_MISS`, `X_NOCOPY`) is asked for (`MAIN`, `EXEC`) the same way. A child gets `--bincfi-wait SOCKET` after `--bincfi-store STORE`; `rt_init` takes it off the argument vector (ignored under `AT_SECURE`). |
+| `rt_init` | Only in wait mode: the socket (`$BINCFI_SOCKET`, else `<runtime dir>/bincfi/bincfid.sock`, the runtime directory being `$XDG_RUNTIME_DIR` or `/run/user/UID` if it exists: `faccessat`; else `<store>/tmp/bincfid.sock`). Under `AT_SECURE` the environment is ignored, so a set-id process is never in wait mode. |
+
+`exec_follow`'s request runs in `vfork` and `posix_spawn` children: `wait_copy` writes no state
+and uses under 2 KB of stack (measured: 1,888 bytes), well within the deepest existing path.
 
 ## 3. Exec following: `execve`, `execveat`
 
@@ -108,10 +124,10 @@ The kernel enters user code only at signal delivery, signal return, an rseq abor
 | not ELF, or ELF with a non-system interpreter (not rewritten) | execve as is |
 | set-id file (mode 06000) or file capabilities (`security.capability` xattr) | execve as is, in every mode, with a warning unless `quiet` ("set-id or capabilities"). Running it through the loader would drop its privileges. |
 | dynamic, with a system interpreter (`/lib64/ld-linux-x86-64.so.2` and its 3 other spellings) and a store copy, or already rewritten (`PT_BINCFI`, whatever its interpreter) | `execve(loader, [loader, "--bincfi-store", store, "--argv0", argv[0], path, argv[1..]])`, the same launch as `bincfi run`, so the store copy and the mode apply to the child and its libraries; the store is the parent's, whatever the child's environment says (cases.md LDR-16). For a script: `[loader, --bincfi-store, store, --argv0, interp, interp, (arg), path, argv[1..]]`. |
-| dynamic, with a system interpreter, without a store copy | execve as is (the system loader and original libraries), in every mode, with a warning unless `quiet` ("not in the store"). Under the binCFI loader it would be an original among rewritten libraries, and its first call into one would fault (format 6). |
+| dynamic, with a system interpreter, without a store copy | In `wait` mode, first asked for (§2a); with a copy, as the row above. Otherwise execve as is (the system loader and original libraries), in every mode, with a warning unless `quiet` ("not in the store"). Under the binCFI loader it would be an original among rewritten libraries, and its first call into one would fault (format 6). |
 | the system ld.so itself (build-id equal to the one this loader was made from), e.g. `ldd` | this loader, argv unchanged but for `--bincfi-store store` after argv[0] |
 | static (no `PT_INTERP`) with a store copy | `execve(copy, argv)` |
-| static without a store copy | execve as is, as for set-id ("static, not in the store") |
+| static without a store copy | In `wait` mode, first asked for (§2a). Otherwise execve as is, as for set-id ("static, not in the store") |
 
 A child that is not ready for CFI runs as it is in every mode, deny included (user decision, 2026-12-21): following is best effort, CFI protects the process itself, and a program may run anything (§8). So `prewarm` takes the programs it finds a program may start only with `--children` (cases.md DEP-11). Before, deny refused set-id and static misses with `EACCES`.
 

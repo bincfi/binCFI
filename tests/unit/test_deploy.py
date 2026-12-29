@@ -176,8 +176,7 @@ def test_runtime_source_is_c11():
     if probe.returncode != 0:
         pytest.skip("this gcc has no -Wc11-c2x-compat")
     rt = Path(ldso.__file__).parent.parent / "runtime" / "ldso" / "rt.c"
-    defines = ["-DSTATE_SIZE=65536", *abi.cflags()]
-    r = subprocess.run([gcc, *ldso._cflags(gcc), "-Wc11-c2x-compat", *defines, "-fsyntax-only", str(rt)], capture_output=True, text=True)
+    r = subprocess.run([gcc, *ldso._cflags(gcc), "-Wc11-c2x-compat", *ldso.runtime_defines(), "-fsyntax-only", str(rt)], capture_output=True, text=True)
     assert r.returncode == 0 and "warning" not in r.stderr, r.stderr
 
 

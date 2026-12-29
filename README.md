@@ -48,7 +48,9 @@ In development; release 0.3.0 has milestones M0–M5, M5b, M5c, M5d and M5e:
 - **`/proc/self/exe`** names the program.
 - **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT and Node.js 18 and later (V8). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
-Next: on-demand rewriting through a background service (M6), then hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
+Since 0.3.0, main also has M6: **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by `bincfid`, a per-user service, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5).
+
+Next: hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGRESS.md).
 
 **Security status: a research prototype, not for production use yet.**
 - **Coarse-grained:** it enforces the coarse-grained BinCFI policy, as in the paper.

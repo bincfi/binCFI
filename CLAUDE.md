@@ -23,7 +23,10 @@ binCFI is a new implementation, written from the published paper and this reposi
 ## Project Structure
 
 ```
-src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), progress.py (the progress display of long commands), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime), daemon/ (later)
+src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), progress.py (the progress display of long commands), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime; ldso/waitc.c: wait mode's client, included by rt.c)
+                 daemon/: bincfid, wait mode's rewriting service (M6): protocol (the wire format; the one source of waitc.c's constants), listener (socket,
+                 systemd activation, one service per socket), jobs, scheduler (priorities, memory budget), worker (a job: own session, own limits,
+                 outlives the service), service (the selectors loop), cli (`bincfi daemon`), systemd/ (the user units `daemon enable` writes)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
                  core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
@@ -38,9 +41,11 @@ tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
 tests/security/  hijack tests: corrupted pointers must end in a CFI violation (within and across modules)
 tests/modcheck/  the instrumented loader: dlopen/dlclose, warn/quiet/deny, store checks, wrong loader, PT_INTERP
+tests/wait/      M6: test_service.py (bincfid through client.py, a Python client of the protocol), test_wait.py (whole processes in wait mode:
+                 empty store, D1's deny and transparency, the service stopped at any time, bad replies; BINCFI_TEST_SYSTEMD=1: a systemd restart)
 tests/syscalls/  M5: exec following (system/popen/posix_spawn/vfork/execvp, scripts, static, setuid), /proc/self/exe, executable memory
 tests/pairing/   the pairing tracer (opt-in --pairing): tracer.c single-steps rewritten programs; every ret must go where its call pushed
-tests/apps/      the functionality app suite (opt-in --apps): bash, perl, python3, vim, git, curl, lynx, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
+tests/apps/      the functionality app suite (opt-in --apps; --wait: from an empty store through bincfid): bash, perl, python3, vim, git, curl, lynx, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
                  compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64);
@@ -73,7 +78,9 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Loader runtime: opening copies | rt.c `read_elf`, `store_open`, `swap_in`, `abi_refused`, `report_original`, `register_mapped` |
 | JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
 | JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
-| Store, prewarm, audit | store.py `put`, `lookup`, `outdated`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
+| Store, prewarm, audit | store.py `put` (the module lock, re-check, `verify_copy`, meta), `lookup`, `outdated`, `module_lock`, `gc`, `refresh_candidates`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
+| Wait mode: the service (M6) | daemon/service.py `Service._request` (hit, failure cache, join, new job), `_ended`, `_begin_stop`; daemon/scheduler.py; daemon/worker.py `run`, `_job`; daemon/protocol.py `cflags`, `default_socket` |
+| Wait mode: the loader (M6) | runtime/ldso/waitc.c `wait_copy` (request, progress line, recovery: store, lock, reconnect); rt.c `wait_in`/`rt_openat`, `check_copy`, `deny_why`, `static_main`, `exec_follow`, `wait_settings` |
 | Discovery (what prewarm predicts) and its cache | discover.py `module_candidates`, `resolve`, `is_program`, `starts_programs`, `Facts` (what is read in one module), `Memory` (`<store>/discovery.json`; bump `VERSION` when `strings` or `words` change) |
 | Prewarm's scheduling (processes, memory, large modules last, Ctrl+C) | deploy.py `_put_parallel`, `_put_child`, `_stop`, `rewrite_memory`, `code_size`, `large_notice`, `default_jobs` |
 | Progress display | progress.py `Progress` (`plan`, `begin`, `stage`, `end`; `one` for a command's own rewrite); a rewrite reports through `rewrite(stage=)` |
@@ -84,7 +91,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 ## Conventions
 
 - binCFI is a clean implementation (see Provenance): never consult, copy or port the 2013 BinCFI code.
-- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, jit.s, ldso/rt.c, ldso/rt.s, ldso/jit.c), which is `0BSD`. See LICENSE.
+- Every source file starts with an SPDX line (after any shebang): `BSD-2-Clause`, except the runtime embedded into rewritten binaries (`src/bincfi/runtime/`: lookup.s, jit.s, ldso/rt.c, ldso/rt.s, ldso/jit.c, ldso/waitc.c), which is `0BSD`. See LICENSE.
 - Every e2e test checks that original files are unchanged (`compare_programs(..., watched_files=...)`).
 - Corpus programs must be deterministic and exit 0; `tests/e2e/test_corpus_baseline.py` enforces this.
 - Unit tests that need specific code shapes assemble them with the `assemble` fixture (`as` + `ld`, no compiler) rather than depending on the corpus. Runnable freestanding programs use kinds `exec` and `static-pie` (see tests/unit/test_rewrite_shapes.py).
@@ -123,13 +130,18 @@ uv run bincfi rewrite /lib64/ld-linux-x86-64.so.2 -o /tmp/ld.dbg --debug-options
 sudo bincfi install-loader [--apt-hook]   # install /lib64/ld-bincfi64.so.2, always rewritten (~2 s); --apt-hook: the same after every dpkg run (needs a root-owned bincfi)
 uv run bincfi store put /lib/x86_64-linux-gnu/libc.so.6 [--store DIR]   # rewritten copy into the store (default ~/.cache/bincfi/store)
 BINCFI_STORE=DIR /tmp/ld.so.cfi /usr/bin/ls      # whole process under binCFI (or: bincfi run --loader /tmp/ld.so.cfi ls; scripts too: bincfi run ./x.sh)
-                                 # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny
+                                 # children are followed (BINCFI_FOLLOW_EXEC=follow|warn|off); BINCFI_UNINSTRUMENTED=warn|quiet|deny|wait
                                  # store copies of executables also run directly: "$(bincfi store path PROG | cut -d' ' -f2)" args
 uv run bincfi audit /usr/bin/ls                  # which modules the store has
 uv run bincfi prewarm /usr/bin/perl --manifest perl [--children] [--store DIR] [-j N] [--refresh] [-q|-v]   # rewrite everything a program loads (deps, NSS, libgcc_s, manifests) into the store; remakes copies with outdated interfaces (--refresh: also copies another binCFI made)
                                  # plus what discovery predicts (discover.py: strings, plugin dirs, RUNPATH, siblings; -n shows why;
                                  # --exclude GLOB, --no-discover): the libraries; --children: also the programs it may start (without a copy
                                  # they run unprotected in every mode); --trace -- CMD ARGS: what a real run loads and starts (LD_AUDIT)
+uv run bincfi store ls|verify|gc|forget|refresh [-n]   # the store: list (copies, failures), check (header, sha256 meta), clean up (not while bincfid runs),
+                                 # drop one module, rewrite the files now at the originals' paths
+uv run bincfi daemon run|start|stop|status|log|enable|disable [--store DIR] [--socket P] [--loader L] [-j N]   # M6: bincfid; with it,
+                                 # BINCFI_UNINSTRUMENTED=wait rewrites store misses while the process waits (no copy to be had: denied, D1)
+uv run pytest --apps --wait tests/apps   # the app suite from an empty store, through bincfid
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
 uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8):

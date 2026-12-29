@@ -103,11 +103,16 @@ def rewrite(
     relax: set[int] | frozenset[int] = frozenset(),
     debug_options: bool = False,
     stage: Stage | None = None,
+    data: bytes | None = None,
+    mode: int | None = None,
 ) -> RewriteResult:
     """`relax` lists indirect jumps (original addresses) that check both tables whatever
     their label (overrides; docs/design.md, "Policy"). `debug_options`: the runtime in the
     copy (ld.so's, or a static program's) honours BINCFI_DEBUG_SS. `stage` is told what the
-    rewrite is doing and how far it is (progress.py)."""
+    rewrite is doing and how far it is (progress.py). `data`: the original's bytes, already
+    read (bincfid reads them through the descriptor the requesting process opened); `path` is
+    then only the module's name (JIT engines are known by file name), and `mode` the copy's
+    permission bits (default: the original's)."""
     tell = stage or (lambda name, share: None)
     path, output = Path(path), Path(output)
     if path.resolve() == output.resolve():
@@ -116,7 +121,7 @@ def rewrite(
 
     t = time.monotonic()
     tell("analyzing", 0.0)
-    original = path.read_bytes()
+    original = data if data is not None else path.read_bytes()
     image = ElfImage(original, path)
     a = analyze(image, report=lambda share: tell("analyzing", share))
     seconds["analyze"] = time.monotonic() - t
@@ -196,7 +201,7 @@ def rewrite(
     data = writer.build(original, seg, rw, interp=interp, entry=entry)
     # Never setuid/setgid: granting privileges to the rewritten copy is the administrator's
     # decision (chmod), not a side effect of rewriting (docs/design.md, "Known gaps").
-    writer.write_file(output, data, path.stat().st_mode & 0o1777)
+    writer.write_file(output, data, (mode if mode is not None else path.stat().st_mode) & 0o1777)
     seconds["write"] = time.monotonic() - t
 
     return RewriteResult(

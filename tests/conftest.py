@@ -39,6 +39,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "the first run after a code change rewrites ~200 modules",
     )
     parser.addoption(
+        "--wait",
+        action="store_true",
+        help="with --apps: start from an empty store in wait mode (M6): a bincfid makes every module while "
+        "the apps run, instead of a prewarm",
+    )
+    parser.addoption(
         "--pairing",
         action="store_true",
         help="run the pairing tracer (tests/pairing): single-steps rewritten programs and checks "

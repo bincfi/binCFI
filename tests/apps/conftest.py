@@ -10,6 +10,10 @@ runs a subset): only their programs and manifests are rewritten, into a tree of 
 Store copies of the programs name the loader as their interpreter, so they also run on their
 own. /lib64/ld-bincfi64.so.2 is not installed by the tests; a short symlink in /tmp
 (`short_loader`) stands in for it.
+
+With --wait (M6), the store starts empty and the apps run in wait mode: a bincfid on that store
+makes every module while they wait, programs and their children included. Each run starts
+from an empty store; a step may then take minutes (WAIT_STEP_TIMEOUT).
 """
 
 from __future__ import annotations
@@ -183,15 +187,20 @@ class AppRuntime:
     started by the kernel, which runs the loader named by its PT_INTERP). Each returns the
     argv and the file to execute."""
 
-    def __init__(self, loader: Path, store: Path):
+    def __init__(self, loader: Path, store: Path, socket: str | None = None):
         self.loader = loader
         self.store = store
+        self.socket = socket  # wait mode's bincfid (--wait), else deny mode
+        self.timeout = WAIT_STEP_TIMEOUT if socket else STEP_TIMEOUT
 
     def env(self, base: dict[str, str]) -> dict[str, str]:
         env = {k: v for k, v in base.items() if not k.startswith("BINCFI_")}
         # Every message on stderr, where the scenarios compare output (by default a warning
         # goes there only on a terminal: docs/cases.md LDR-29).
-        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="deny", BINCFI_LOG="stderr")
+        env.update(BINCFI_STORE=str(self.store), BINCFI_UNINSTRUMENTED="wait" if self.socket else "deny",
+                   BINCFI_LOG="stderr")
+        if self.socket:
+            env["BINCFI_SOCKET"] = self.socket
         return env
 
     def through_loader(self, program: str, args: list[str]) -> tuple[list[str], None]:
@@ -205,11 +214,18 @@ class AppRuntime:
         return [program, *args], str(copy)
 
 
+STEP_TIMEOUT = 180
+WAIT_STEP_TIMEOUT = 1800  # a step's modules are made while it waits (--wait)
+
+
 @pytest.fixture(scope="session")
-def app_runtime() -> AppRuntime:
+def app_runtime(request) -> AppRuntime:
     from bincfi import deploy
     from bincfi.rewrite.rewriter import rewrite
 
+    if request.config.getoption("--wait"):
+        yield from _wait_runtime(rewrite)
+        return
     names = selected()
     tag = tool_hash()
     if names != list(SCENARIOS):  # a subset gets its own tree: the full store would hide a missing module
@@ -241,3 +257,45 @@ def app_runtime() -> AppRuntime:
     before = hash_files(originals)
     yield AppRuntime(loader, store)
     assert hash_files(originals) == before, "an original module changed during the app suite"
+
+
+def _wait_runtime(rewrite):
+    """--wait: the cached loader, an empty store, and a bincfid on it for the whole session."""
+    import subprocess
+    import sys
+    import tempfile
+    import time
+
+    from tests.wait.conftest import Service, jobs_done
+
+    tree = CACHE / tool_hash()
+    loader = tree / "ld.so.cfi"
+    if not loader.exists():
+        tree.mkdir(parents=True, exist_ok=True)
+        rewrite(SYSTEM_LOADER, tree / "ld.so.tmp")
+        (tree / "ld.so.tmp").rename(loader)
+    d = Path(tempfile.mkdtemp(prefix="bcaw", dir="/tmp"))
+    store = d / "store"
+    if "python3" in selected():  # recorded now, applied when bincfid makes python3's copy (store.put)
+        from bincfi.jit import optin
+
+        optin.write(store, PYTHON, ["cpython-perf"])
+    service = Service(store, str(d / "s.sock"), "--loader", str(short_loader(loader)))
+    if os.environ.get("BINCFI_PREWARM_JOBS"):
+        service.options += ("-j", os.environ["BINCFI_PREWARM_JOBS"])
+    service.start()
+    programs, manifest = selected_modules()
+    before = hash_files([*programs, *manifest])
+    t0 = time.monotonic()
+    try:
+        yield AppRuntime(loader, store, service.sock)
+    finally:
+        service.stop()
+        jobs_done(store, 1800)
+        ends = service.events("end")
+        made = sum(e["result"] == "done" for e in ends)
+        print(f"\n--wait: bincfid made {made} modules ({len(ends) - made} failed) in {time.monotonic() - t0:.0f} s; "
+              f"{sum(e['answer'] == 'joined' for e in service.events('request'))} requests joined a running job",
+              file=sys.stderr)
+        subprocess.run(["rm", "-rf", str(d)])
+    assert hash_files([*programs, *manifest]) == before, "an original module changed during the app suite"

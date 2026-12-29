@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,8 +62,14 @@ def build(src: Path, d: Path, program: Path) -> tuple[Path, Path]:
 
 
 def copies(store: Path) -> dict[str, Path]:
-    """Store files by their path under the store (format directory included)."""
-    return {str(p.relative_to(store)): p for p in store.rglob("*") if p.is_file() and "overrides" not in p.parts}
+    """Store copies by their path under the store (format directory included): f<N>/<2 hex>/<rest>
+    only, not what sits beside them (overrides, M6's meta/, failed/ and tmp/)."""
+    out = {}
+    for p in store.rglob("*"):
+        rel = p.relative_to(store)
+        if p.is_file() and len(rel.parts) == 3 and re.fullmatch(r"f\d+", rel.parts[0]):
+            out[str(rel)] = p
+    return out
 
 
 def mixed(d: Path, libs_from: Path, program_from: Path, program_rel: str) -> Path:

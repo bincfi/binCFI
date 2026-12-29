@@ -103,13 +103,14 @@ def with_word(data: bytearray, w: int, label: str) -> bytes:
 def apply(root: str | os.PathLike, build_id: str) -> Path | None:
     """Make the store copy of `build_id` (if there is one) carry its programs' opt-in, in a
     new file renamed over the old one. Returns the store path, or None without a copy."""
-    from bincfi.store import atomic, path_for
+    from bincfi.store import atomic, module_lock, path_for
 
     dst = path_for(root, build_id)
-    if not dst.is_file():
-        return None
-    data = with_word(bytearray(dst.read_bytes()), word(root, build_id), str(dst))
-    atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
+    with module_lock(root, build_id):  # a writer of the copy, as store.put
+        if not dst.is_file():
+            return None
+        data = with_word(bytearray(dst.read_bytes()), word(root, build_id), str(dst))
+        atomic(dst, lambda tmp: Path(tmp).write_bytes(data))
     return dst
 
 

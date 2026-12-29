@@ -382,15 +382,16 @@ def test_stale_loader_is_reported(progs, cfi_runtime):
     args = [progs.host, "reload", progs.a, progs.b]
     expected = original(*args).stdout
     stale = f"binCFI: WARNING: the binCFI loader is stale (made from another build than {LIBC})"
-    for mode in ("warn", "wait"):
+    for mode in ("warn", "bogus"):  # an unknown mode is warn
         r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED=mode))
         assert (r.returncode, r.stdout) == (0, expected), r
         assert r.stderr.decode().count(stale) == 1, r.stderr
     r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED="quiet"))
     assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
-    r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED="deny"))
-    assert r.returncode == 127 and r.stdout == b"", r
-    assert b"binCFI: denied: the binCFI loader is stale" in r.stderr, r.stderr
+    for mode in ("deny", "wait"):  # wait mode is deny mode, except that a miss goes to bincfid first (M6)
+        r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_SYSTEM_LOADER=str(LIBC), BINCFI_UNINSTRUMENTED=mode))
+        assert r.returncode == 127 and r.stdout == b"", r
+        assert b"binCFI: denied: the binCFI loader is stale" in r.stderr, r.stderr
     # The real system loader: current, nothing said.
     r = cfi_runtime.run(args, env=cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny"))
     assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
-# Long checks, weekly and on demand: all 35 app-suite scenarios (CI runs 15), and GNU
+# Long checks, weekly and on demand: all 35 app-suite scenarios (CI runs 15), prewarmed and in
+# wait mode from an empty store (bincfid makes each module as the programs ask for it), and GNU
 # coreutils' and libstdc++'s own test suites, each test run as the original and as a whole
 # process under binCFI (both scripts exit 1 on any unexpected difference; a failure on both
 # sides is not one); the default suite inside other distributions' roots (docs/compat.md:
@@ -33,6 +34,12 @@ jobs:
   apps-full:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # deny: prewarm, then each scenario in deny mode; wait: an empty store, a bincfid on
+        # it, each scenario in wait mode (docs/design.md M6)
+        mode: [deny, wait]
     env:
       BINCFI_PREWARM_JOBS: 4
     steps:
@@ -62,7 +69,7 @@ jobs:
           (while sleep 30; do
              echo "[monitor] $(date -u +%T) $(free -m | awk '/Mem:/ {print "mem used " $3 " MB, avail " $7 " MB"}'), disk free $(df -m --output=avail / | tail -1) MB"
            done) &
-          uv run pytest --apps tests/apps -ra --durations=10
+          uv run pytest --apps ${{ matrix.mode == 'wait' && '--wait' || '' }} tests/apps -ra --durations=10
 
   coreutils:
     runs-on: ubuntu-24.04

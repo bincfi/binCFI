@@ -498,7 +498,7 @@ def _assembled(source: bytes) -> bytes:
 SCENARIO_NAMES = list(SCENARIOS)
 
 
-def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, str]):
+def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, str], timeout: float = 180):
     """`launch(program, args)` gives the argv and the file to execute (None: argv[0])."""
     workdir.mkdir()
     for name, data in sc.files.items():
@@ -520,7 +520,7 @@ def _run(sc: Scenario, workdir: Path, home: Path, launch, env_extra: dict[str, s
     for args in sc.steps:
         argv, executable = launch(sc.program, args)
         p = subprocess.run(argv, executable=executable, cwd=workdir, env=env, input=sc.stdin or b"",
-                           capture_output=True, timeout=180, check=False)
+                           capture_output=True, timeout=timeout, check=False)
         steps.append((args[:3], p.returncode, p.stdout, p.stderr))
     outputs = {n: (workdir / n).read_bytes() if (workdir / n).exists() else None for n in sc.outputs}
     return steps, outputs
@@ -540,7 +540,7 @@ def test_app_behaves_the_same(name, app_runtime, keys, http_url, made, tmp_path)
     for args, code, _, err in expected[0]:
         assert code == 0, f"the original fails at {args}: {err.decode(errors='replace')[-500:]}"
     for how, launch in (("through the loader", app_runtime.through_loader), ("directly", app_runtime.directly)):
-        actual = _run(sc, tmp_path / how.replace(" ", "-"), home, launch, app_runtime.env({}))
+        actual = _run(sc, tmp_path / how.replace(" ", "-"), home, launch, app_runtime.env({}), app_runtime.timeout)
         for (args, *exp), (_, *act) in zip(expected[0], actual[0]):
             assert act == exp, (
                 f"{name} {args}, {how}: exit {exp[0]} -> {act[0]}\n"

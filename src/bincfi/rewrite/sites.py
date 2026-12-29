@@ -52,6 +52,7 @@ _RECORD = struct.Struct("<IIBBBBI")
 ROUTINES = ("ret", "plt", "icall", "ij", "tail", "jtab")
 ROUTINE_HEADER_OFFSET = {"ret": 48, "plt": 52, "icall": 56, "ij": 60, "tail": 72, "jtab": 76}
 HEADER_RELAXED_COUNT = 80  # u32: number of relaxed sites
+HEADER_BUILD_ID = 96  # u8 length, then the original's build-id (at most 31 bytes)
 
 KIND_CODES = {BranchKind.IJ: 1, BranchKind.IC: 2, BranchKind.PLT: 3, BranchKind.TAIL: 4, BranchKind.JTAB: 5}
 _KIND_BY_CODE = {v: k for k, v in KIND_CODES.items()}
@@ -152,6 +153,14 @@ class RewrittenModule:
 
     def header_u32(self, off: int) -> int:
         return struct.unpack_from("<I", self.data, self.header_offset + off)[0]
+
+    @property
+    def build_id(self) -> str | None:
+        """The original's build-id, as the header records it (offset 96: length, bytes), or
+        None: the build-id the loader compares with the file it opened (rt.c read_elf)."""
+        at = self.header_offset + HEADER_BUILD_ID
+        n = self.data[at] if at < len(self.data) else 0
+        return self.data[at + 1 : at + 1 + n].hex() if 0 < n <= 31 else None
 
     def routine_entry(self, name: str) -> int:
         return self.header_u32(ROUTINE_HEADER_OFFSET[name])

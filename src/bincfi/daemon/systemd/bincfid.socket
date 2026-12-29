@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# bincfid's socket, held by systemd: the service starts at the first request, and connections
+# made while it restarts wait in the backlog. Written by `bincfi daemon enable`.
+[Unit]
+Description=binCFI rewriting service socket (wait mode)
+Documentation=https://bincfi.dev/usage/
+
+[Socket]
+ListenSequentialPacket=%t/bincfi/bincfid.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
