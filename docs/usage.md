@@ -333,8 +333,10 @@ runs unprotected, with the warning, as in `deny` mode.
 **If the service stops** (`bincfi daemon stop`, a crash, a restart), nothing protected is lost. A process whose modules
 are in the store never needs it. A rewrite under way runs on by itself and puts its copy in the store; a process waiting
 for it waits on, then takes the copy. A process that needs a new module while the service is down, with no rewrite of
-that module running, is denied at once, with the message above. `bincfi daemon stop` lets running rewrites finish;
-`--abort` ends them too (to free their memory), and the processes waiting for them are denied.
+that module running, is denied at once, with the message above. `bincfi daemon stop` lets running rewrites finish; a
+rewrite still queued when its `--timeout` runs out is not started (the `-j` and memory limits hold while it stops), and
+the processes waiting for it are denied. `--abort` ends the running rewrites too (to free their memory), and the
+processes waiting for them are denied; the command fails if it cannot confirm that they ended.
 
 **Running it with systemd.** `bincfi daemon enable` installs two user units, `bincfid.socket` and `bincfid.service`
 (in `~/.config/systemd/user/`), with the full path of this `bincfi`: systemd then starts the service at the first
@@ -344,7 +346,7 @@ without systemd, containers), use `bincfi daemon start`, which runs it in the ba
 | Command | Purpose |
 |---|---|
 | `bincfi daemon run\|start` | Serve in the foreground, or start it in the background (if the systemd units are enabled: start the socket). `-j N`: rewrites at once; `--no-prefetch`. |
-| `bincfi daemon stop [--abort] [--timeout S]` | Stop it: it answers the processes waiting now for `S` seconds (default 10), as their rewrites finish. |
+| `bincfi daemon stop [--abort] [--timeout S]` | Stop it: it answers the processes waiting now for `S` seconds (default 10), as their rewrites finish. `--abort`: end the running rewrites (exit status 1 if that cannot be confirmed). |
 | `bincfi daemon status [--json]` | Whether it runs, its rewrites with their progress, and the processes waiting. |
 | `bincfi daemon log [-f] [-n LINES]` | Its log (`<store>/bincfid.log`): every request, hit, rewrite and failure. |
 | `bincfi daemon enable\|disable` | Install or remove the systemd user units. |

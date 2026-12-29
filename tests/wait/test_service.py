@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -285,6 +286,97 @@ def test_stop_while_waiting(service, abort):
         _ok_copy(a, service.root)
     assert service.proc.wait(10) == 0
     assert not os.path.exists(service.sock)
+    if abort:
+        assert "1 running rewrite was ended" in out.stdout, out.stdout
+
+
+def _stop(service: Service, *extra: str) -> subprocess.CompletedProcess:
+    words = [str(BINCFI), "daemon", "stop", "--socket", service.sock, "--store", str(service.root), *extra]
+    return subprocess.run(words, capture_output=True, text=True, env=clean_env(), timeout=240)
+
+
+@pytest.mark.parametrize("deadline", [False, True])
+def test_stop_keeps_the_limits(wait_dir, deadline):
+    """Stopping starts a queued job only within the limits (`-j 1` here), when room frees; a
+    job still queued at the stop's deadline is never started, and its clients get FAIL
+    STOPPED. Before (PR #37's review), every queued job with waiters started at once, whatever
+    `-j` and the memory."""
+    svc = Service(wait_dir / "store", str(wait_dir / "s.sock"), "--no-prefetch", "-j", "1")
+    svc.start()
+    try:
+        first, second = system_lib(MEDIUM), system_lib(SMALL)
+        a = client.connect(svc.sock)
+        client.send_request(a, first, svc.root)
+        svc.wait_for(lambda: svc.events("job"))
+        b = client.connect(svc.sock)
+        client.send_request(b, second, svc.root)
+        svc.wait_for(lambda: len(svc.events("request")) == 2)
+        out = _stop(svc, "--timeout", "1" if deadline else "120")
+        assert out.returncode == 0, out.stderr
+        ra, rb = client.receive_all(a), client.receive_all(b)
+        assert svc.proc.wait(30) == 0
+        jobs = svc.events("job")
+        if deadline:
+            assert len(jobs) == 1, f"the queued job was started while stopping: {jobs}"
+            assert ra.final.code == "STOPPED" and "still being rewritten" in ra.final.reason, ra.final
+            assert rb.final.code == "STOPPED" and "was not started" in rb.final.reason, rb.final
+            jobs_done(svc.root, 180)
+            assert store.lookup(svc.root, first) is not None
+            assert store.lookup(svc.root, second) is None
+        else:
+            _ok_copy(ra, svc.root)
+            _ok_copy(rb, svc.root)
+            events = svc.events()
+            ended = next(i for i, e in enumerate(events) if e["event"] == "end" and e["job"] == jobs[0]["job"])
+            started = next(i for i, e in enumerate(events) if e["event"] == "job" and e["job"] == jobs[1]["job"])
+            assert started > ended, "two jobs ran at once under -j 1 while stopping"
+    finally:
+        svc.stop()
+
+
+FAKE_SERVICE = """
+import fcntl, os, socket, sys, time
+lock = open(sys.argv[1] + ".lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+lock.write(str(os.getpid()))
+lock.flush()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.bind(sys.argv[1])
+s.listen(8)
+print("ready", flush=True)
+time.sleep(300)
+"""
+
+
+@pytest.mark.parametrize("rewriting", [True, False])
+def test_stop_abort_unanswered(wait_dir, rewriting):
+    """A service that does not answer the stop request is stopped with SIGTERM, which lets its
+    rewrites go on: `daemon stop --abort` says so, and fails while a module's lock is held (a
+    rewrite may run). Before (PR #37's review), it reported the rewrites ended."""
+    sock = str(wait_dir / "s.sock")
+    root = wait_dir / "store"
+    fake = subprocess.Popen([sys.executable, "-I", "-c", FAKE_SERVICE, sock], stdout=subprocess.PIPE, text=True)
+    lock = None
+    try:
+        assert fake.stdout.readline().strip() == "ready"
+        if rewriting:
+            lock = store.take_module_lock(root, "ab" * 20)
+            assert lock is not None
+        out = _stop(Service(root, sock), "--abort")
+        assert fake.wait(30) == -signal.SIGTERM
+    finally:
+        if lock is not None:
+            os.close(lock)
+        if fake.poll() is None:
+            fake.kill()
+            fake.wait()
+    assert "did not answer the stop request" in out.stdout + out.stderr, out
+    if rewriting:
+        assert out.returncode == 1, out
+        assert "--abort was not carried out" in out.stderr, out.stderr
+    else:
+        assert out.returncode == 0, out
+        assert "no rewrite was running" in out.stdout, out.stdout
 
 
 def test_refuses_another_uid(service):

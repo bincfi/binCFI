@@ -15,7 +15,8 @@ Every message starts with HEADER {u32 magic "BCFD", u16 proto, u16 type}, little
   PROGRESS  PROGRESS_BODY, every second: per mille done, seconds, queue position, stage, name
   OK        the copy's descriptor (SCM_RIGHTS), opened read-only
   FAIL      FAIL_BODY: a code (FAILS) and a reason
-  STATUS    a JSON text: the answer to a STATUS request
+  STATUS    a JSON text: the answer to a STATUS request; and to KIND_STOP, {stopping, abort,
+            jobs: the pids of the jobs running, which FLAG_ABORT ends}
 
 A proto outside [PROTO_MIN, PROTO_CUR] gets FAIL VERSION. The loader and the service may come
 from different binCFIs (the loader is system-wide, the service is the user's), so a change here

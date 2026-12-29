@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -181,6 +183,9 @@ def _start(args, root: Path, sock: str) -> int:
 # -- stop --------------------------------------------------------------------------------------
 
 
+ABORT_WAIT = 10.0  # seconds for the jobs `--abort` ended to exit (they remove their unfinished files)
+
+
 def _stop(args, root: Path, sock: str) -> int:
     from bincfi.daemon import protocol
     from bincfi.daemon.listener import running_pid
@@ -197,8 +202,17 @@ def _stop(args, root: Path, sock: str) -> int:
         return 0
     wait = args.timeout if args.timeout is not None else STOP_TIMEOUT
     reply = _ask(sock, protocol.KIND_STOP, protocol.FLAG_ABORT if args.abort else 0, max(1, round(wait)))
-    if reply is None:
-        os.kill(pid, 15)  # it does not answer: SIGTERM stops it the same way, without --abort
+    answered = reply is not None and reply.type == protocol.STATUS
+    jobs: dict[int, int | None] = {}  # with --abort: the jobs the service ended, and a pidfd of each
+    if answered and args.abort:
+        try:
+            jobs = {int(p): _pidfd(int(p)) for p in json.loads(reply.text).get("jobs", [])}
+        except (ValueError, TypeError, AttributeError):
+            answered = False
+    if not answered:  # SIGTERM stops it the same way, but cannot carry --abort (PR #37's review)
+        _say(f"bincfid (pid {pid}) did not answer the stop request: stopping it with SIGTERM"
+             + (", which lets its running rewrites go on" if args.abort else ""))
+        os.kill(pid, signal.SIGTERM)
     timeout = wait + 5.0
     end = time.monotonic() + timeout
     display = Progress()
@@ -209,20 +223,74 @@ def _stop(args, root: Path, sock: str) -> int:
     finally:
         display.close()
     if _alive(pid):
+        _close_pidfds(jobs)
         _say(f"bincfid (pid {pid}) has not stopped after {timeout:.0f} s")
         return 1
     if systemd:
         _systemctl("stop", "bincfid.socket", "bincfid.service", check=False)
-    if args.abort:
-        print("bincfid stopped; running rewrites were ended")
+    if args.abort and answered:
+        return _jobs_ended(jobs)
+    running = _held_locks(root)
+    if args.abort:  # not carried out: only no module lock held shows that no rewrite runs
+        if running:
+            _say(f"bincfid stopped; --abort was not carried out: {running} module lock{'s are' if running != 1 else ' is'} "
+                 "held, so rewrites it started may go on")
+            return 1
+        print("bincfid stopped; no rewrite was running")
         return 0
-    from bincfi import store
-
-    locks = root / store.LOCK_DIR
-    running = sum(store.locked(p) for p in locks.iterdir()) if locks.is_dir() else 0
     print("bincfid stopped" + (f"; {running} rewrite{'s' if running != 1 else ''} it started go on and put "
                                "their copies in the store" if running else ""))
     return 0
+
+
+def _pidfd(pid: int) -> int | None:
+    """A pidfd of `pid` (readable once it exits); -1 if it is gone; None without pidfds."""
+    try:
+        return os.pidfd_open(pid)
+    except ProcessLookupError:
+        return -1
+    except (OSError, AttributeError):
+        return None
+
+
+def _close_pidfds(jobs: dict[int, int | None]) -> None:
+    for fd in jobs.values():
+        if fd is not None and fd >= 0:
+            os.close(fd)
+
+
+def _job_runs(pid: int, fd: int | None) -> bool:
+    if fd is None:
+        return _alive(pid)
+    return fd >= 0 and not select.select([fd], [], [], 0)[0]
+
+
+def _jobs_ended(jobs: dict[int, int | None]) -> int:
+    """`daemon stop --abort`, answered: success only once every job the service ended has exited."""
+    end = time.monotonic() + ABORT_WAIT
+    display = Progress()
+    try:
+        while (left := [p for p, fd in jobs.items() if _job_runs(p, fd)]) and time.monotonic() < end:
+            display.finding("stopping bincfid", "", f"ending {len(left)} rewrite{'s' if len(left) != 1 else ''}")
+            time.sleep(0.1)
+    finally:
+        display.close()
+        _close_pidfds(jobs)
+    n = len(jobs)
+    if left:
+        _say(f"bincfid stopped; {len(left)} of its {n} running rewrite{'s' if n != 1 else ''} did not end within "
+             f"{ABORT_WAIT:.0f} s of SIGTERM (pid {', '.join(map(str, left))})")
+        return 1
+    print("bincfid stopped; " + (f"its {n} running rewrite{'s were' if n != 1 else ' was'} ended" if n
+                                 else "no rewrite was running"))
+    return 0
+
+
+def _held_locks(root: Path) -> int:
+    from bincfi import store
+
+    locks = root / store.LOCK_DIR
+    return sum(store.locked(p) for p in locks.iterdir()) if locks.is_dir() else 0
 
 
 def _alive(pid: int) -> bool:

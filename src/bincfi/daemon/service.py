@@ -15,11 +15,15 @@ While it waits, the client gets PROGRESS every second, then OK with the copy's d
 FAIL. A copy the requesting loader would refuse (its interface ranges) is answered FAIL
 INTERFACE; the copy stays in the store.
 
-Stopping (SIGTERM, SIGINT, a STOP request): the socket is closed, waiter-less queued jobs are
-dropped, queued jobs with waiters start now, and the clients connected are answered as their
-jobs end, until `stop_timeout`, when the rest get FAIL STOPPED (and wait on the module's lock
-themselves: waitc.c). Running jobs go on after the service exits. STOP with FLAG_ABORT ends them
-too (SIGTERM: they remove their unfinished files).
+Stopping (SIGTERM, SIGINT, a STOP request): the socket is closed, queued jobs no process waits
+for are dropped (and no prefetch is queued), and the clients connected are answered as their
+jobs end, until `stop_timeout`. Queued jobs with waiters still start only within the limits
+(`jobs`, the memory), as room frees: a stop must not start more at once than the memory allows
+(PR #37's review). At `stop_timeout` the rest get FAIL STOPPED: a running job's waiters wait on
+the module's lock themselves (waitc.c); a job not started by then never is, and its waiters are
+denied, unless a restarted service makes it. Running jobs go on after the service exits. STOP
+with FLAG_ABORT ends them too (SIGTERM: they remove their unfinished files); its answer names
+their pids, so that `bincfi daemon stop --abort` can tell whether they ended.
 
 The log, `<store>/bincfid.log`, has a JSON line per event.
 """
@@ -247,8 +251,11 @@ class Service:
             self._final(conn, P.status(json.dumps(self.status())))
             return
         if req.kind == P.KIND_STOP:
-            self._final(conn, P.ok())
-            self._begin_stop(abort=bool(req.flags & P.FLAG_ABORT), why="stop request", timeout=req.pid or None)
+            abort = bool(req.flags & P.FLAG_ABORT)
+            # the jobs running now: with abort, the ones ended (no job starts after an abort)
+            jobs = [j.pid for j in self.scheduler.running.values()]
+            self._final(conn, P.status(json.dumps({"stopping": True, "abort": abort, "jobs": jobs})))
+            self._begin_stop(abort=abort, why="stop request", timeout=req.pid or None)
             return
         if req.kind not in (P.LIB, P.MAIN, P.EXEC) or len(fds) != 1:
             self._final(conn, P.fail("BADREQ", "a request for a module carries one descriptor"))
@@ -326,9 +333,11 @@ class Service:
     # -- jobs ----------------------------------------------------------------------------------
 
     def _schedule(self) -> None:
-        if self.stopping is not None and self.abort:
-            return
-        for job in self.scheduler.ready(everything=self.stopping is not None):
+        if self.stopping is not None:
+            if self.abort:
+                return
+            self._drop_unwaited()
+        for job in self.scheduler.ready():
             self._start(job)
 
     def _start(self, job: Job) -> None:
@@ -385,6 +394,8 @@ class Service:
                 job.result = ("fail", msg["fail"], msg.get("reason", ""))
 
     def _prefetch(self, parent: Job, paths: list[str]) -> None:
+        if self.stopping is not None:  # only what a process waits for
+            return
         for path in paths:
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
@@ -533,13 +544,17 @@ class Service:
             self.listener.close()
         for conn in list(self.pending):
             self._close(conn)
-        for job in list(self.scheduler.queue):
-            if not job.waiters:
-                self._forget(job)
+        self._drop_unwaited()
         if abort:
             self._abort_jobs()
         else:
             self._schedule()
+
+    def _drop_unwaited(self) -> None:
+        """Stopping: a queued job no process waits for (prefetch, a client gone) is dropped."""
+        for job in list(self.scheduler.queue):
+            if not job.waiters:
+                self._forget(job)
 
     def _abort_jobs(self) -> None:
         for job in list(self.scheduler.running.values()):
@@ -550,8 +565,13 @@ class Service:
 
     def _shutdown(self) -> None:
         for conn, job in list(self.waiting.items()):
-            self._final(conn, P.fail("STOPPED", "bincfid stopped" + ("" if self.abort else
-                                                                       f"; {job.short} is still being rewritten")))
+            if self.abort:
+                why = "bincfid stopped"
+            elif job.pid:
+                why = f"bincfid stopped; {job.short} is still being rewritten"
+            else:  # still queued at the deadline: never started (the limits hold while stopping)
+                why = f"bincfid stopped; {job.short} was not started"
+            self._final(conn, P.fail("STOPPED", why))
         for conn in list(self.pending):
             self._close(conn)
         for job in list(self.scheduler.queue):

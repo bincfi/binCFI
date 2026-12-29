@@ -37,32 +37,29 @@ class Scheduler:
             return self.budget - sum(j.estimate for j in self.running.values())
         return deploy.available_memory() * deploy.REWRITE_BUDGET - sum(j.to_come() for j in self.running.values())
 
-    def ready(self, everything: bool = False) -> list[Job]:
-        """The jobs to start now, taken off the queue. `everything`: every waited-for job,
-        whatever the limits (the service is stopping: the processes are stopped now)."""
+    def ready(self) -> list[Job]:
+        """The jobs to start now, taken off the queue. The limits hold while the service stops
+        too (PR #37's review): a stop must not start more at once than the memory allows."""
         out: list[Job] = []
         queue = self.order()
-        if everything:
-            out = [j for j in queue if j.waiters]
-        else:
-            if not self.running and queue:
-                out.append(queue[0])
-            left = None
-            blocked = False
-            for j in queue:
-                if j in out:
-                    continue
-                if len(self.running) + len(out) >= self.jobs:
-                    break
-                if j.priority == PREFETCH and blocked:
-                    break
-                if left is None:
-                    left = self.room() - sum(o.estimate for o in out)
-                if j.estimate <= left:
-                    out.append(j)
-                    left -= j.estimate
-                elif j.priority < PREFETCH:
-                    blocked = True
+        if not self.running and queue:
+            out.append(queue[0])
+        left = None
+        blocked = False
+        for j in queue:
+            if j in out:
+                continue
+            if len(self.running) + len(out) >= self.jobs:
+                break
+            if j.priority == PREFETCH and blocked:
+                break
+            if left is None:
+                left = self.room() - sum(o.estimate for o in out)
+            if j.estimate <= left:
+                out.append(j)
+                left -= j.estimate
+            elif j.priority < PREFETCH:
+                blocked = True
         for j in out:
             self.queue.remove(j)
         return out

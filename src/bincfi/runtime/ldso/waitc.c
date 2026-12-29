@@ -14,7 +14,9 @@
    connects; when the connection breaks, goes silent (wait_silence) or the service is not
    there, the client looks in the store, then waits while the module's lock is held (a job
    outlives its service and publishes its copy), then reconnects once (a restarted service).
-   Only then is the process denied.
+   Only then is the process denied. BINCFI_WAIT_TIMEOUT bounds every step of this: each one
+   gets at most what is left before the deadline (within), connecting and sending included
+   (PR #37's review: a full backlog took the 30 s silence limit, whatever the timeout).
 
    Runs in vfork and posix_spawn children (exec_follow): writes no state, and its stack stays
    small (the request is the largest object). */
@@ -70,6 +72,14 @@ static u64 now_ms(void) {
 static void sleep_ms(u64 ms) {
     u64 ts[2] = {ms / 1000, (ms % 1000) * 1000000};
     sc2(SYS_nanosleep, ts, 0);
+}
+
+/* `ms`, or less: what is left before `deadline` (0: none set). */
+static u64 within(u64 deadline, u64 ms) {
+    if (!deadline) return ms;
+    u64 now = now_ms();
+    if (now >= deadline) return 0;
+    return deadline - now < ms ? deadline - now : ms;
 }
 
 static void show(struct wshow *w, const char *doing, const char *stage, i32 per_mille) {
@@ -150,7 +160,8 @@ static i64 wait_connect(const struct state *s, u64 patience_ms) {
     return c;
 }
 
-static int wait_send(i64 c, const struct state *s, i64 fd, const u8 *bid, i32 bidlen, int kind, const char *path) {
+static int wait_send(i64 c, const struct state *s, i64 fd, const u8 *bid, i32 bidlen, int kind, const char *path,
+                     u64 patience_ms) {
     struct wreq q;
     memset(&q, 0, sizeof q);
     q.magic = WAIT_MAGIC;
@@ -168,13 +179,14 @@ static int wait_send(i64 c, const struct state *s, i64 fd, const u8 *bid, i32 bi
     struct iov v = {&q, sizeof q};
     struct { u64 len; i32 level, type; i32 fd, pad; } cm = {20, SOL_SOCKET, SCM_RIGHTS, (i32)fd, 0};
     struct msghdr_ mh = {0, 0, 0, &v, 1, &cm, sizeof cm, 0, 0};
-    for (i32 tries = 0; tries < 50; tries++) {
+    u64 end = now_ms() + patience_ms;
+    for (;;) {
         i64 r = sc3(SYS_sendmsg, c, &mh, MSG_NOSIGNAL);
         if (r == (i64)sizeof q) return 1;
         if (r != -EAGAIN && r != -EINTR) return 0;
+        if (now_ms() >= end) return 0;
         sleep_ms(20);
     }
-    return 0;
 }
 
 enum { W_COPY, W_FAIL, W_BROKEN };
@@ -193,7 +205,7 @@ static int wait_answer(const struct state *s, i64 c, const u8 *bid, i32 bidlen, 
             return W_FAIL;
         }
         if (now - last >= (u64)s->wait_silence * 1000) return W_BROKEN;
-        u64 ts[2] = {0, 250000000}; /* a quarter second: the display, the silence limit */
+        u64 ts[2] = {0, within(deadline, 250) * 1000000}; /* a quarter second: the display, the silence limit */
         struct { i32 fd; u16 events, revents; } pfd = {(i32)c, POLLIN, 0};
         i64 r = sc4(SYS_ppoll, &pfd, 1, ts, 0);
         if (r == -EINTR || r == 0) {
@@ -267,11 +279,11 @@ static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, i
     u64 deadline = s->wait_timeout ? w.start + (u64)s->wait_timeout * 1000 : 0;
     i64 out = -1;
     int reconnected = 0, connected_once = 0;
-    i64 c = wait_connect(s, (u64)s->wait_silence * 1000);
+    i64 c = wait_connect(s, within(deadline, (u64)s->wait_silence * 1000));
     for (;;) {
         if (c >= 0) {
             connected_once = 1;
-            int r = wait_send(c, s, fd, bid, bidlen, kind, path)
+            int r = wait_send(c, s, fd, bid, bidlen, kind, path, within(deadline, 1000))
                         ? wait_answer(s, c, bid, bidlen, se, &w, deadline, &out, why, cap)
                         : W_BROKEN;
             sc1(SYS_close, c);
@@ -292,7 +304,7 @@ static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, i
         if (lock_held(s, bid, bidlen)) {
             while (lock_held(s, bid, bidlen) && (!deadline || now_ms() < deadline)) {
                 show(&w, "waiting for the rewrite of ", "bincfid stopped", -1);
-                sleep_ms(1000);
+                sleep_ms(within(deadline, 1000));
             }
             sfd = store_open((struct state *)s, bid, bidlen, spath, se);
             if (sfd > 0) {
@@ -306,7 +318,7 @@ static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, i
         }
         if (connected_once && !reconnected) {
             reconnected = 1;
-            c = wait_connect(s, (u64)s->wait_silence * 1000);
+            c = wait_connect(s, within(deadline, (u64)s->wait_silence * 1000));
             if (c >= 0) continue;
         }
         cat(why, 0, cap, connected_once ? "bincfid stopped before the copy was made"

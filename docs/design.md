@@ -638,8 +638,13 @@ is rewritten. A store hit never connects.
   4. a process arriving while the service is down waits on a held lock too, and is otherwise denied at once;
   5. under socket activation systemd holds the socket across restarts, and a new service adopts running jobs through
      their locks;
-  6. `bincfi daemon stop` answers the clients waiting now as their jobs end (until `--timeout`); `--abort` also ends the
-     jobs (SIGTERM: they remove their unfinished files);
+  6. `bincfi daemon stop` answers the clients waiting now as their jobs end (until `--timeout`). A queued job still
+     starts only within the limits (`-j`, the memory), as room frees: a stop must not start more at once than the
+     memory allows (PR #37's review); one still queued at the deadline is never started, and its waiters get `FAIL
+     STOPPED` and are denied unless a restarted service makes it. `--abort` also ends the jobs (SIGTERM: they remove
+     their unfinished files); the stop's answer names them, and the command succeeds only once they have exited. A
+     service that does not answer is stopped with SIGTERM, which cannot carry `--abort`: the command says so, and fails
+     while a module's lock is held;
   7. only a rewrite error goes into the failure cache, never a job killed by a signal, its own alarm, or short of
      memory or disk;
   8. start-up cleanup removes only unfinished copies whose lock is free.

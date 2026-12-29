@@ -408,6 +408,47 @@ def test_daemon_stop_while_waiting(wrt, progs):
     assert out == f"{SLOW}: loaded\n"
 
 
+@pytest.mark.parametrize("held", ["backlog", "lock"])
+def test_wait_timeout_bounds_every_step(wrt_down, progs, held):
+    """BINCFI_WAIT_TIMEOUT bounds the whole wait, every step of it: connecting to a service
+    whose backlog is full (each attempt used to take the 30 s silence limit, whatever the
+    timeout: PR #37's review), and waiting on a job's lock with no service. Denied with the
+    timeout as the reason, within the timeout and a margin."""
+    w = wrt_down
+    w.own(progs["dl"])
+    keep: list[socket.socket] = []
+    lock = None
+    if held == "backlog":
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        srv.bind(w.sock)
+        srv.listen(0)
+        keep.append(srv)
+        while True:  # fill its backlog: one more connect gets EAGAIN
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            c.setblocking(False)
+            keep.append(c)
+            try:
+                c.connect(w.sock)
+            except BlockingIOError:
+                break
+    else:
+        lock = store.take_module_lock(w.root, store.read_build_id(progs["libctor"]))
+        assert lock is not None
+    t = time.monotonic()
+    try:
+        got = w.run([progs["dl"], progs["libctor"]], timeout=120, BINCFI_WAIT_TIMEOUT="2")
+    finally:
+        took = time.monotonic() - t
+        for s in keep:
+            s.close()
+        if lock is not None:
+            os.close(lock)
+    assert got.returncode == 127, got.stderr
+    assert "CTOR" not in got.stdout
+    assert "no copy within BINCFI_WAIT_TIMEOUT" in got.stderr, got.stderr
+    assert took < 2 + 3, f"waited {took:.1f} s with BINCFI_WAIT_TIMEOUT=2"
+
+
 def test_concurrent_processes(wrt, progs):
     """8 processes need the same module at once: one rewrite, all run."""
     procs = [wrt.start([progs["dl"], "libm.so.6"]) for _ in range(8)]
