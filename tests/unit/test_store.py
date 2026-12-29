@@ -210,6 +210,28 @@ def test_store_commands(lib, tmp_path, capsys):
         os.close(fd)
 
 
+def test_refresh(lib, tmp_path, capsys):
+    """An upgrade replaces an original: `store refresh` rewrites the new file at the path meta
+    recorded; once its copy is there, there is nothing left to refresh."""
+    import shutil
+
+    root = tmp_path / "store"
+    path = tmp_path / "libx.so"
+    shutil.copy2(lib(1), path)
+    store.put(root, path)
+    old = ElfImage.from_path(path).build_id
+    shutil.copy2(lib(2), tmp_path / "new.so")
+    (tmp_path / "new.so").replace(path)  # as dpkg does
+    new = ElfImage.from_path(path).build_id
+    assert store.refresh_candidates(root) == [(str(path), old, new)]
+    assert main(["store", "refresh", "-n", "--store", str(root)]) == 0
+    assert store.lookup_id(root, new) is None
+    assert main(["store", "refresh", "--store", str(root)]) == 0
+    assert store.lookup_id(root, new) is not None
+    assert store.refresh_candidates(root) == []
+    assert "rewriting" in capsys.readouterr().out
+
+
 def test_no_literal_format_directory():
     """The store's format directory comes from abi.FORMAT (store.FORMAT_DIR, rt.c's STR(FORMAT)):
     a literal would go stale when the format changes (user, 2026-12-28)."""

@@ -142,7 +142,9 @@ enum { K_FREE, K_REWRITTEN, K_ORIGINAL, K_VDSO, K_ANON, K_FFI, K_JIT };
    module's indirect jump, CLS_IJMP that may also enter them (jit.c). */
 enum { CLS_RET = 0, CLS_CALL = 1, CLS_IJMP = 2, CLS_JCALL = 3, CLS_JIJMP = 4 };
 #define JIT_MARK (1UL << 63) /* rt_dispatch's result for a zone: go there natively */
-enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2 };
+/* MODE_WAIT: deny mode, except that a module the store lacks is first asked of bincfid
+   (waitc.c; docs/design.md M6). */
+enum { MODE_WARN = 0, MODE_QUIET = 1, MODE_DENY = 2, MODE_WAIT = 3 };
 enum { FOLLOW_ON = 0, FOLLOW_WARN = 1, FOLLOW_OFF = 2 }; /* BINCFI_FOLLOW_EXEC */
 
 /* A GTT entry: absolute [lo, hi), load bias, the MTTs and the binCFI header (module-relative);
@@ -207,6 +209,11 @@ struct state {
     u32 jit_noted;           /* jit.c said once that an engine's request was not opted in */
     i32 logto, pad3;         /* where messages go: LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE (log) */
     char syslog[108];        /* BINCFI_SYSLOG: the syslog socket; empty for /dev/log */
+    char sock[108];          /* wait mode: bincfid's socket (BINCFI_SOCKET, $XDG_RUNTIME_DIR/bincfi/bincfid.sock) */
+    i32 wait_timeout;        /* BINCFI_WAIT_TIMEOUT: seconds a wait may take in all, 0: no limit */
+    i32 wait_silence;        /* seconds without a message after which bincfid counts as stopped */
+    i32 wait_fd, pad4;       /* the descriptor of the last module bincfid gave no copy of, and why: */
+    char wait_why[WAIT_REASON_LEN]; /* ld.so maps a module just after opening it (report_original) */
 };
 
 /* JIT engines: everything is in jit.c, included at the end of this file; these are its only
@@ -220,6 +227,12 @@ static void jit_moved(u64 r, u64 engine);
 static void jit_sigreturn(const struct mod *m, u64 rip, u64 shown);
 static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi);
 static u64 jit_static_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
+
+/* Wait mode: everything is in waitc.c, included at the end of this file. */
+struct fdent;
+static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, int kind, const char *path,
+                     struct fdent *se, char *why, u64 cap);
+static int denying(const struct state *s) { return s->mode == MODE_DENY || s->mode == MODE_WAIT; }
 /* struct state is read-only except during an update; the last page of the area stays
    writable and holds the lock that serialises updates (ld.so's own hooks run under its load
    lock, but since M5 any thread's mmap, mprotect and munmap can update the GTT). */
@@ -815,6 +828,7 @@ static int read_elf(i64 fd, struct fdent *e, u8 *bid, i32 *bidlen) {
 /* Open the store's copy of the original with build-id bid, checked: path receives its
    name (640 bytes), se its ELF description. Returns the descriptor, 0 on a miss, -1 for a
    stale or unsafe store file (reported). */
+static i64 check_copy(i64 sfd, const u8 *bid, i32 bidlen, const char *path, struct fdent *se);
 static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, struct fdent *se) {
     static const char hex[] = "0123456789abcdef";
     if (!s->store[0] || bidlen < 2) return 0;
@@ -831,6 +845,14 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
     if (sfd < 0) return 0;
+    return check_copy(sfd, bid, bidlen, path, se);
+}
+
+/* The checks of a store file open as sfd (`path` names it in messages): a regular file owned
+   by this user or root and not writable by others, a rewritten module this loader runs, of the
+   original with build-id bid. Returns sfd, or -1 with sfd closed (reported). Also for the copy
+   bincfid sends (waitc.c). */
+static i64 check_copy(i64 sfd, const u8 *bid, i32 bidlen, const char *path, struct fdent *se) {
     u8 st[144];
     u32 uid = (u32)sc1(SYS_getuid, 0);
     u8 sbid[32];
@@ -900,6 +922,50 @@ static int exec_class(struct state *s, i64 fd, char *copy);
 static void unprotected_child(const struct state *s, const char *path, const char *why);
 static int streq(const char *a, const char *b);
 
+/* The message of a process denied in wait mode: what, the file, and in parentheses why. */
+static void deny_why(const char *what, const char *path, const char *why) {
+    char tail[WAIT_REASON_LEN + 8];
+    u64 n = cat(tail, 0, sizeof tail, " (");
+    n = cat(tail, n, sizeof tail, why);
+    cat(tail, n, sizeof tail, ")");
+    say_fatal(what, path, tail);
+    sc1(SYS_exit_group, 127);
+}
+
+/* Wait mode, a program that needs its store copy to run (a static one, exec following): ask
+   bincfid for it, `kind` WAIT_MAIN or WAIT_EXEC, the original open as fd. 1 with `copy` (640
+   bytes) its store path, or 0 with why. */
+static int wait_store_path(const struct state *s, i64 fd, int kind, const char *path, char *copy, char *why,
+                           u64 cap) {
+    struct fdent e;
+    u8 bid[32];
+    i32 bidlen;
+    if (!read_elf(fd, &e, bid, &bidlen)) {
+        cat(why, 0, cap, "not an x86-64 ELF module");
+        return 0;
+    }
+    i64 c = wait_copy(s, fd, bid, bidlen, kind, path, &e, why, cap);
+    if (c < 0) return 0;
+    sc1(SYS_close, c);
+    i64 sfd = store_open((struct state *)s, bid, bidlen, copy, &e); /* the copy bincfid put there */
+    if (sfd <= 0) {
+        cat(why, 0, cap, "bincfid's copy is not in the store");
+        return 0;
+    }
+    sc1(SYS_close, sfd);
+    return 1;
+}
+
+static int wait_main(struct state *s, i64 fd, char *copy, char *why, u64 cap) {
+    char name[256];
+    char link[32];
+    u64 n = cat(link, 0, sizeof link, "/proc/self/fd/");
+    cat_dec(link, n, sizeof link, (u64)fd);
+    i64 len = sc4(SYS_readlinkat, AT_FDCWD, link, name, sizeof name - 1);
+    name[len > 0 ? len : 0] = 0;
+    return wait_store_path(s, fd, WAIT_MAIN, name, copy, why, cap);
+}
+
 /* ld.so run as a static program's loader (`ld.so PROG`, `bincfi run PROG`): glibc 2.34 and
    later execute PROG again by its path, earlier ones crash on it. binCFI does what the later
    ones do, on every version, when ld.so opens PROG: it runs PROG's store copy, which carries
@@ -907,10 +973,18 @@ static int streq(const char *a, const char *b);
    a copy, deny mode refuses it, as it refuses an original module; the other modes run PROG as
    it is, with a warning, as exec following does. Returns 0 if PROG is not in ld.so's
    arguments (fd still open), -1 if the exec failed (fd closed) (docs/cases.md LDR-15). */
-static int static_main(struct state *s, const char *path, i64 fd, int cls, const char *copy) {
+static int static_main(struct state *s, const char *path, i64 fd, int cls, char *copy) {
     i64 at = 1;
     while (at < s->argc && !streq(s->argv[at], path)) at++;
     if (at >= s->argc) return 0;
+    if (cls == X_MISS && s->mode == MODE_WAIT) { /* its copy from bincfid, or denied */
+        char why[WAIT_REASON_LEN];
+        if (wait_main(s, fd, copy, why, sizeof why)) {
+            cls = X_STATIC;
+        } else {
+            deny_why("denied: not instrumented: ", path, why);
+        }
+    }
     if (cls == X_MISS) {
         if (s->mode == MODE_DENY) {
             say_fatal("denied: not instrumented: ", path, "");
@@ -925,6 +999,28 @@ static int static_main(struct state *s, const char *path, i64 fd, int cls, const
     sc1(SYS_close, fd);
     sc3(SYS_execve, cls == X_STATIC ? copy : path, nv, s->envp);
     return -1;
+}
+
+/* Wait mode, a module the store lacks (or holds a copy this loader refuses): bincfid's copy
+   swapped in for fd, as swap_in does; without one, e keeps K_ORIGINAL and the reason, fd is
+   untouched, and rt_mmap denies the process if ld.so maps it (D1). */
+static void wait_in(struct state *s, i64 fd, i64 flags, const u8 *bid, i32 bidlen, int is_main, const char *path,
+                    struct fdent *e, char *why, u64 cap) {
+    struct fdent se;
+    i64 sfd = wait_copy(s, fd, bid, bidlen, is_main ? WAIT_MAIN : WAIT_LIB, path, &se, why, cap);
+    if (sfd < 0) return;
+    i64 r = sc3(SYS_dup3, sfd, fd, flags & O_CLOEXEC);
+    sc1(SYS_close, sfd);
+    if (r < 0) {
+        cat(why, 0, cap, "the copy could not take the original's descriptor");
+        return;
+    }
+    e->kind = K_REWRITTEN;
+    e->incompatible = 0;
+    e->nload = se.nload;
+    memcpy(e->load, se.load, sizeof se.load);
+    e->hdr = se.hdr;
+    e->hdr_vaddr = se.hdr_vaddr;
 }
 
 HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
@@ -970,7 +1066,10 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
         s->argv0_slot = 0;
         end_update(&u);
     }
-    if (e.kind == K_ORIGINAL) swap_in(s, fd, flags, bid, bidlen, &e);
+    char why[WAIT_REASON_LEN];
+    why[0] = 0;
+    if (e.kind == K_ORIGINAL && swap_in(s, fd, flags, bid, bidlen, &e) != 1 && s->mode == MODE_WAIT && !e.incompatible)
+        wait_in(s, fd, flags, bid, bidlen, is_main, (const char *)path, &e, why, sizeof why);
     if (is_main && e.kind == K_REWRITTEN) {
         struct upd u;
         begin_update(&u);
@@ -989,6 +1088,12 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
         if (s->fds[i].kind == K_FREE) slot = &s->fds[i];
     if (slot) *slot = e;
     else say("too many open modules; not tracked: ", e.path, "");
+    if (why[0]) {
+        s->wait_fd = (i32)fd;
+        cat(s->wait_why, 0, sizeof s->wait_why, why);
+    } else if (s->wait_fd == (i32)fd) {
+        s->wait_fd = -1;
+    }
     end_update(&u);
     return fd;
 }
@@ -1025,7 +1130,7 @@ static void report_original(struct state *s, const struct fdent *e) {
     if (e->incompatible) { /* a rewritten file this loader cannot run: say which side to update */
         char why[200];
         incompat_why(&e->hdr, why, sizeof why);
-        if (s->mode == MODE_DENY) {
+        if (denying(s)) {
             say_fatal("denied: ", e->path, "");
             say_fatal("  ", why, "");
             sc1(SYS_exit_group, 127);
@@ -1034,6 +1139,8 @@ static void report_original(struct state *s, const struct fdent *e) {
         say("  ", why, "");
         return;
     }
+    if (s->mode == MODE_WAIT)
+        deny_why("denied: not instrumented: ", e->path, e->fd >= 0 && e->fd == s->wait_fd ? s->wait_why : "not in the store");
     if (s->mode == MODE_DENY) {
         say_fatal("denied: not instrumented: ", e->path, "");
         sc1(SYS_exit_group, 127);
@@ -1049,7 +1156,7 @@ static void report_original(struct state *s, const struct fdent *e) {
 HID i64 rt_mmap(i64 addr, i64 len, i64 prot, i64 flags, i64 fd, i64 off) {
     struct state *s = ST();
     struct fdent *e = fd >= 0 ? find_fd(s, fd) : 0;
-    if (e && e->kind == K_ORIGINAL && s->mode == MODE_DENY) report_original(s, e); /* before mapping */
+    if (e && e->kind == K_ORIGINAL && denying(s)) report_original(s, e); /* before mapping */
     i64 r = sc6(SYS_mmap, addr, len, prot, flags, fd, off);
     if (!e || (u64)r > (u64)-4096) return r;
     const struct load *l = 0;
@@ -1295,19 +1402,35 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
         if (fd < 0) return sc3(SYS_execve, path, argv, envp);
     }
     cls = exec_class(s, fd, copy);
-    sc1(SYS_close, fd);
     const char *what = interp ? interp : path;
-    if (cls == X_NOTELF || cls == X_PASS) return sc3(SYS_execve, path, argv, envp);
-    /* No loader path (a static program's runtime): dynamically linked children are not
-       followed. */
-    if (!s->loader[0] && (cls == X_LOADER || cls == X_NOCOPY || cls == X_LDSO)) return sc3(SYS_execve, path, argv, envp);
+    if (cls == X_NOTELF || cls == X_PASS || (!s->loader[0] && (cls == X_LOADER || cls == X_NOCOPY || cls == X_LDSO))) {
+        /* No loader path (a static program's runtime): dynamically linked children are not
+           followed. */
+        sc1(SYS_close, fd);
+        return sc3(SYS_execve, path, argv, envp);
+    }
     int runs = may_execute(path) && (!interp || may_execute(interp));
+    char note[100];
+    note[0] = 0;
+    if (s->mode == MODE_WAIT && s->follow == FOLLOW_ON && runs && (cls == X_MISS || cls == X_NOCOPY)) {
+        /* Its copy from bincfid; without one it runs as it is, as in deny mode (D1). */
+        char why[WAIT_REASON_LEN];
+        if (wait_store_path(s, fd, WAIT_EXEC, what, copy, why, sizeof why)) {
+            cls = cls == X_MISS ? X_STATIC : X_LOADER;
+        } else {
+            u64 n = cat(note, 0, sizeof note, " (");
+            n = cat(note, n, sizeof note, why);
+            cat(note, n, sizeof note, ")");
+        }
+    }
+    sc1(SYS_close, fd);
     if (cls == X_SETID || cls == X_MISS || cls == X_NOCOPY) {
         if (runs)
             unprotected_child(s, what,
-                              cls == X_SETID  ? " (set-id or capabilities)"
-                              : cls == X_MISS ? " (static, not in the store)"
-                                              : " (not in the store)");
+                              note[0]         ? note
+                              : cls == X_SETID ? " (set-id or capabilities)"
+                              : cls == X_MISS  ? " (static, not in the store)"
+                                               : " (not in the store)");
         return sc3(SYS_execve, path, argv, envp);
     }
     if (s->follow == FOLLOW_WARN) {
@@ -1318,7 +1441,7 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
     i64 argc = 0;
     if (argv)
         while (argv[argc]) argc++;
-    const char *nv[argc + 10];
+    const char *nv[argc + 12];
     i64 k = 0;
     const char *file;
     if (cls == X_LDSO && !interp) { /* the system ld.so run as a program: this loader instead */
@@ -1327,6 +1450,10 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
         if (s->store[0]) { /* the store that has the copies, whatever the environment (LDR-16) */
             nv[k++] = "--bincfi-store";
             nv[k++] = s->store;
+        }
+        if (s->mode == MODE_WAIT) { /* and wait mode, with its service */
+            nv[k++] = "--bincfi-wait";
+            nv[k++] = s->sock;
         }
         for (i64 i = 1; i < argc; i++) nv[k++] = argv[i];
     } else if (cls == X_STATIC) { /* its store copy runs on its own */
@@ -1345,6 +1472,10 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
         if (s->store[0]) { /* the store that has the copy, whatever the environment (LDR-16) */
             nv[k++] = "--bincfi-store";
             nv[k++] = s->store;
+        }
+        if (s->mode == MODE_WAIT) {
+            nv[k++] = "--bincfi-wait";
+            nv[k++] = s->sock;
         }
         nv[k++] = "--argv0";
         if (interp) {
@@ -1453,7 +1584,7 @@ static i64 exec_memory(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64 a4, 
     if (fixed && overlaps_module(s, (u64)a1, (u64)a1 + (u64)a2)) return sc6(nr, a1, a2, a3, a4, a5, a6);
     i64 jr;
     if (jit_exec_request(s, nr, a1, a2, a3, a4, a5, a6, site, &jr)) return jr;
-    if (s->mode == MODE_DENY) {
+    if (denying(s)) {
         say("denied: executable memory outside any module (CFI cannot check code there)", "", "");
         return -EACCES;
     }
@@ -2590,11 +2721,46 @@ static void check_current(struct state *s, const struct hdr *h, const char *othe
     int same = bidlen == h->bid_len;
     for (i32 i = 0; same && i < bidlen; i++) same = bid[i] == h->bid[i];
     if (same || s->mode == MODE_QUIET) return;
-    if (s->mode == MODE_DENY) {
+    if (denying(s)) {
         say_fatal("denied: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
         sc1(SYS_exit_group, 127);
     }
     say("WARNING: the binCFI loader is stale (made from another build than ", sys, "): run `sudo bincfi install-loader`");
+}
+
+static u64 atou(const char *v) {
+    u64 n = 0;
+    while (v && *v >= '0' && *v <= '9') n = n * 10 + (u64)(*v++ - '0');
+    return n;
+}
+
+/* Wait mode's settings (not under AT_SECURE; after the store): bincfid's socket, as
+   daemon/protocol.py default_socket chooses it ($BINCFI_SOCKET; else in the runtime directory,
+   $XDG_RUNTIME_DIR or /run/user/UID, whichever exists; else in the store);
+   BINCFI_WAIT_TIMEOUT; and, for tests, a debug loader's shorter silence limit
+   (BINCFI_DEBUG_HEARTBEAT, seconds). */
+static int is_dir(const char *p) { return sc3(SYS_faccessat, AT_FDCWD, p, X_OK) == 0; }
+
+static void wait_settings(struct state *s, char **envp) {
+    const char *v = getenv_(envp, "BINCFI_SOCKET");
+    char run[64];
+    u64 n = cat(run, 0, sizeof run, "/run/user/");
+    cat_dec(run, n, sizeof run, (u64)sc0(SYS_getuid));
+    if (v && *v == '/') {
+        cat(s->sock, 0, sizeof s->sock, v);
+    } else if ((v = getenv_(envp, "XDG_RUNTIME_DIR")) && *v == '/' && is_dir(v)) {
+        n = cat(s->sock, 0, sizeof s->sock, v);
+        cat(s->sock, n, sizeof s->sock, "/bincfi/bincfid.sock");
+    } else if (is_dir(run)) {
+        n = cat(s->sock, 0, sizeof s->sock, run);
+        cat(s->sock, n, sizeof s->sock, "/bincfi/bincfid.sock");
+    } else {
+        n = cat(s->sock, 0, sizeof s->sock, s->store);
+        cat(s->sock, n, sizeof s->sock, "/tmp/bincfid.sock");
+    }
+    s->wait_timeout = (i32)atou(getenv_(envp, "BINCFI_WAIT_TIMEOUT"));
+    u64 hb = atou(getenv_(envp, "BINCFI_DEBUG_HEARTBEAT"));
+    if (hb && (((const struct hdr *)__bincfi_header)->flags & FLAG_DEBUG)) s->wait_silence = (i32)hb;
 }
 
 /* Returns the stack pointer ld.so starts with: sp, or above a `--argv0 A` that rt_init took
@@ -2623,6 +2789,10 @@ HID u64 *rt_init(u64 *sp) {
     s->log[0] = 0;
     s->logto = LOG_AUTO;
     s->syslog[0] = 0;
+    s->sock[0] = 0;
+    s->wait_timeout = 0;
+    s->wait_silence = WAIT_SILENCE;
+    s->wait_fd = -1;
     s->store[0] = 0;
     s->loader[0] = 0;
     s->main[0] = 0;
@@ -2646,6 +2816,7 @@ HID u64 *rt_init(u64 *sp) {
         const char *v = getenv_(envp, "BINCFI_UNINSTRUMENTED");
         if (v && prefix(v, "quiet")) s->mode = MODE_QUIET;
         else if (v && prefix(v, "deny")) s->mode = MODE_DENY;
+        else if (v && prefix(v, "wait")) s->mode = MODE_WAIT;
         const char *log = getenv_(envp, "BINCFI_LOG");
         if (log && prefix(log, "stderr") && !log[6]) s->logto = LOG_STDERR;
         else if (log && prefix(log, "syslog") && !log[6]) s->logto = LOG_SYSLOG;
@@ -2670,6 +2841,7 @@ HID u64 *rt_init(u64 *sp) {
             u64 n = cat(s->store, 0, sizeof s->store, store);
             cat(s->store, n, sizeof s->store, "/.cache/bincfi/store");
         }
+        if (s->mode == MODE_WAIT) wait_settings(s, envp);
     }
 
     u64 self = (u64)__bincfi_base;
@@ -2741,6 +2913,8 @@ HID u64 *rt_init(u64 *sp) {
                 }
                 if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {
                     struct fdent fe;
+                    fe.incompatible = 0;
+                    fe.fd = -1; /* mapped by the kernel: wait mode cannot swap it */
                     cat(fe.path, 0, sizeof fe.path, execfn);
                     report_original(s, &fe);
                 }
@@ -2768,6 +2942,19 @@ HID u64 *rt_init(u64 *sp) {
                 argc -= 2;
                 argv = (const char **)(sp + 1);
             }
+            /* `--bincfi-wait SOCKET`: the parent waited for copies (wait mode); so does this
+               child, whatever its environment. */
+            if (argc >= 4 && streq(argv[1], "--bincfi-wait")) {
+                if (!secure) {
+                    cat(s->sock, 0, sizeof s->sock, argv[2]);
+                    s->mode = MODE_WAIT;
+                }
+                sp[3] = sp[1];
+                sp[2] = (u64)(argc - 2);
+                sp += 2;
+                argc -= 2;
+                argv = (const char **)(sp + 1);
+            }
             /* `ld.so --argv0 A PROG ARGS` (exec following, rt_exec): ld.so before 2.33 takes
                --argv0 for the program. Take it off: argc and argv[0] move up two slots,
                and the program's argv[0] slot (PROG's) gets A once PROG is open. */
@@ -2789,3 +2976,4 @@ HID u64 *rt_init(u64 *sp) {
 }
 
 #include "jit.c" /* JIT engines (see the declarations after struct state) */
+#include "waitc.c" /* wait mode: bincfid's client (see the declarations after struct state) */

@@ -61,6 +61,8 @@ def _private_dir(d: Path) -> None:
         d.mkdir(parents=True, mode=0o700)
     except FileExistsError:
         pass
+    except OSError as exc:
+        raise ListenerError(f"cannot make {d}: {exc.strerror}") from None
     st = d.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
         raise ListenerError(f"{d}: not a directory of yours closed to others (mode {st.st_mode & 0o7777:o})")

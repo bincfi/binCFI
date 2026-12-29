@@ -66,22 +66,31 @@ PROGRESS_BODY = struct.Struct(f"<IIII{STAGE_LEN}s{NAME_LEN}s")
 FAIL_BODY = struct.Struct(f"<II{REASON_LEN}s")
 OK_BODY = struct.Struct("<II")
 MAX_MESSAGE = 1 << 16  # STATUS's JSON is cut there
+TICK = 1.0  # seconds between two PROGRESS messages to a waiting client
+SILENCE = 30  # seconds without a message after which a client counts the service as stopped
 
 
 class ProtocolError(Exception):
     pass
 
 
-def default_socket(env=None) -> str:
-    """Where bincfid listens, chosen as the loader chooses it (rt.c rt_init): $BINCFI_SOCKET,
-    else $XDG_RUNTIME_DIR/bincfi/bincfid.sock, else /run/user/<uid>/bincfi/bincfid.sock."""
+def default_socket(env=None, root=None) -> str:
+    """Where bincfid listens, chosen as the loader chooses it (rt.c wait_settings):
+    $BINCFI_SOCKET; else in the user's runtime directory, $XDG_RUNTIME_DIR or /run/user/<uid>,
+    whichever exists first: <dir>/bincfi/bincfid.sock (what the systemd socket unit uses, %t);
+    else, without one (no login session: WSL without a user systemd, cron, containers), in
+    the store `root`: <store>/tmp/bincfid.sock."""
     env = os.environ if env is None else env
     if env.get("BINCFI_SOCKET", "").startswith("/"):
         return env["BINCFI_SOCKET"]
-    run = env.get("XDG_RUNTIME_DIR", "")
-    if not run.startswith("/"):
-        run = f"/run/user/{os.getuid()}"
-    return f"{run}/bincfi/bincfid.sock"
+    for run in (env.get("XDG_RUNTIME_DIR", ""), f"/run/user/{os.getuid()}"):
+        if run.startswith("/") and os.path.isdir(run):
+            return f"{run}/bincfi/bincfid.sock"
+    if root is None:
+        from bincfi import store
+
+        root = store.default_root()
+    return f"{root}/tmp/bincfid.sock"
 
 
 def _cstr(b: bytes) -> str:
@@ -219,6 +228,6 @@ def cflags() -> list[str]:
            f"-DWAIT_REQUEST_SIZE={HEADER.size + REQUEST_BODY.size}",
            f"-DWAIT_PROGRESS_SIZE={HEADER.size + PROGRESS_BODY.size}",
            f"-DWAIT_FAIL_SIZE={HEADER.size + FAIL_BODY.size}",
-           f"-DWAIT_ACCEPTED_SIZE={HEADER.size + ACCEPTED_BODY.size}"]
+           f"-DWAIT_ACCEPTED_SIZE={HEADER.size + ACCEPTED_BODY.size}", f"-DWAIT_SILENCE={SILENCE}"]
     out += [f"-DWAIT_FAIL_{name}={code}" for name, code in FAILS.items()]
     return out

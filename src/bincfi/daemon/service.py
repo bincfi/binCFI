@@ -43,7 +43,7 @@ from bincfi.daemon.jobs import EXEC, PREFETCH, WAITING, Job, Waiter
 from bincfi.daemon.listener import Listener
 from bincfi.daemon.scheduler import Scheduler
 
-TICK = 1.0  # seconds between two PROGRESS messages
+TICK = P.TICK
 REQUEST_PATIENCE = 5.0  # a connection that sends nothing is closed then
 STOP_TIMEOUT = 10.0
 LOG_ROTATE = 8 << 20
@@ -288,7 +288,7 @@ class Service:
             self._answer(waiter, ("done", str(copy)))
             return
         if (why := store.failure(self.root, bid)) is not None:
-            return refuse("REWRITE", f"{why} (remembered; to try again: bincfi store forget {name})")
+            return refuse("REWRITE", f"remembered: {why}")  # `bincfi store forget FILE` clears it
         priority = WAITING if req.kind in (P.LIB, P.MAIN) else EXEC
         job = self.jobs.get(bid)
         if job is not None:
@@ -503,8 +503,9 @@ class Service:
                 continue
             pos = self.scheduler.position(job)
             stage = job.stage if job.pid else "queued"
+            done = _overall(job.stage, job.share) if job.pid else 0.0
             for w in job.waiters:
-                self._send(w.conn, P.progress(int(job.share * 1000), int(now - w.since), pos, stage, job.short,
+                self._send(w.conn, P.progress(int(done * 1000), int(now - w.since), pos, stage, job.short,
                                               proto=w.proto))
 
     # -- stopping ------------------------------------------------------------------------------
@@ -570,6 +571,14 @@ class Service:
                 "prefetch": self.prefetch, "stopping": self.stopping is not None,
                 "running": [j.describe() for j in self.scheduler.running.values()],
                 "queued": [j.describe() for j in self.scheduler.order()], "counts": self.counts}
+
+
+def _overall(stage: str, share: float) -> float:
+    """The share of a rewrite done, from its stage and the share of the stage (progress.STAGES)."""
+    from bincfi.progress import STAGES
+
+    before, own = STAGES.get(stage, (0.0, 0.0))
+    return before + own * max(0.0, min(1.0, share))
 
 
 def _fd_name(fd: int) -> str:

@@ -37,7 +37,7 @@ def add_parser(sub) -> None:
     )
     p.add_argument("action", choices=("run", "start", "stop", "status", "log", "enable", "disable"))
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
-    p.add_argument("--socket", help="socket path (default: $BINCFI_SOCKET or $XDG_RUNTIME_DIR/bincfi/bincfid.sock)")
+    p.add_argument("--socket", help="socket path (default: $BINCFI_SOCKET, else $XDG_RUNTIME_DIR/bincfi/bincfid.sock, else /run/user/UID/bincfi/bincfid.sock, else STORE/tmp/bincfid.sock)")
     p.add_argument("--loader", type=Path, help="interpreter for copies of executables (default /lib64/ld-bincfi64.so.2)")
     p.add_argument("-j", "--jobs", type=int, help="rewrites at once (default: half the cores, at most 8)")
     p.add_argument("--no-prefetch", action="store_true",
@@ -55,7 +55,7 @@ def add_parser(sub) -> None:
 def cmd_daemon(args: argparse.Namespace, root: Path) -> int:
     from bincfi.daemon import protocol
 
-    sock = args.socket or protocol.default_socket()
+    sock = args.socket or protocol.default_socket(root=root.absolute())
     return {"run": _run, "start": _start, "stop": _stop, "status": _status, "log": _log,
             "enable": _enable, "disable": _disable}[args.action](args, root.absolute(), sock)
 

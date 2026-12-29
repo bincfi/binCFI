@@ -617,3 +617,26 @@ def abandoned(root: str | os.PathLike) -> list[Path]:
         if not held:
             out.append(t)
     return out
+
+
+def refresh_candidates(root: str | os.PathLike, progress=None) -> list[tuple[str, str, str]]:
+    """What `bincfi store refresh` remakes: (path, old build-id, new build-id) for each path
+    meta recorded whose file now has another build-id (an upgrade replaced it) of which the
+    store has no current copy and no failure entry. Each new build-id once."""
+    root = Path(root)
+    out: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    metas = sorted((root / META_DIR).glob("*.json")) if (root / META_DIR).is_dir() else []
+    tell = progress or (lambda what, count, now="": None)
+    for n, m in enumerate(metas, 1):
+        old = m.name[: -len(".json")]
+        for path in read_meta(root, old).get("paths", []):
+            tell("checking recorded originals", f"{n}/{len(metas)}", os.path.basename(path))
+            new = read_build_id(path)
+            if not new or new == old or new in seen:
+                continue
+            seen.add(new)
+            copy = lookup_id(root, new)
+            if (copy is None or outdated(copy)) and failure(root, new) is None:
+                out.append((path, old, new))
+    return out

@@ -295,6 +295,41 @@ def _store_gc(args: argparse.Namespace, root: Path) -> int:
     return 0
 
 
+def _store_refresh(args: argparse.Namespace, root: Path) -> int:
+    """Rewrite the new files at the paths meta recorded (after an upgrade replaced them), so
+    the programs that used the old ones find their copies; in parallel, as prewarm. With
+    -n, only list them. Alongside a running bincfid too: the module locks keep them apart."""
+    from bincfi import deploy, store
+
+    display = Progress()
+    with display.ticking():
+        todo = store.refresh_candidates(root, progress=display.finding)
+    display.clear()
+    for path, old, new in todo:
+        print(f"{'to rewrite' if args.dry_run else 'rewriting'} {path} (build-id {old[:12]} -> {new[:12]})")
+    if args.dry_run or not todo:
+        display.close()
+        print(f"{len(todo)} {'to rewrite' if args.dry_run else 'rewritten'}", file=sys.stderr)
+        return 0
+    failed = []
+
+    def finish(group, result) -> None:
+        dst, seconds, error = result
+        e = group[0]
+        if dst is None:
+            failed.append(f"{e.path}: {error}")
+
+    work = [[deploy.PrewarmEntry(os.path.basename(path), Path(path), "rewritten")] for path, _, _ in todo]
+    try:
+        deploy._put_parallel(root, work, {"loader": args.loader}, deploy.default_jobs(), finish, display=display)
+    finally:
+        display.close()
+    for line in failed:
+        print(f"bincfi: {line}", file=sys.stderr)
+    print(f"{len(todo) - len(failed)} rewritten, {len(failed)} failed", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def _store_forget(args: argparse.Namespace, root: Path) -> int:
     """Remove the copy, meta and failure entry of each module named (a file, or a build-id):
     the next use rewrites it again (a failure that bincfid remembers is tried again)."""
@@ -320,7 +355,7 @@ def _store_forget(args: argparse.Namespace, root: Path) -> int:
     return status
 
 
-STORE_MAINTENANCE = {"ls": _store_ls, "verify": _store_verify, "gc": _store_gc, "forget": _store_forget}
+STORE_MAINTENANCE = {"ls": _store_ls, "verify": _store_verify, "gc": _store_gc, "forget": _store_forget, "refresh": _store_refresh}
 
 
 def cmd_sites(args: argparse.Namespace) -> int:
@@ -648,11 +683,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="put FILE...: rewrite into the store; path FILE...: the store copy; ls: every copy and failure; "
         "verify [FILE|BUILD-ID...]: header checks and the sha256 meta recorded; gc [-n]: other formats, copies whose "
         "originals are gone, stale entries (not while bincfid runs); forget FILE|BUILD-ID...: remove a copy, its meta "
-        "and its failure entry",
+        "and its failure entry; refresh [-n]: rewrite the files now at the paths of the store's originals (after an "
+        "upgrade replaced them)",
     )
-    p.add_argument("action", choices=("put", "path", "ls", "verify", "gc", "forget"))
+    p.add_argument("action", choices=("put", "path", "ls", "verify", "gc", "forget", "refresh"))
     p.add_argument("files", nargs="*", type=Path)
-    p.add_argument("-n", "--dry-run", action="store_true", help="gc: only say what it would remove")
+    p.add_argument("-n", "--dry-run", action="store_true", help="gc, refresh: only say what it would do")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.add_argument("--force", action="store_true", help="rewrite even if the store has a copy")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")

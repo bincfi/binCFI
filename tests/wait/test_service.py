@@ -108,14 +108,14 @@ def test_failure_cache(service, assemble):
     t0 = time.monotonic()
     second = client.request(service.sock, lib, service.root)
     assert time.monotonic() - t0 < 0.1
-    assert second.final.code == "REWRITE" and "remembered" in second.final.reason
+    assert second.final.code == "REWRITE" and second.final.reason.startswith("remembered: ")
     assert [r.type for r in second.replies] == [P.FAIL]
     out = subprocess.run([str(BINCFI), "store", "forget", lib, "--store", str(service.root)], capture_output=True,
                          text=True, env=clean_env())
     assert out.returncode == 0, out.stderr
     assert store.failure(service.root, bid) is None
     third = client.request(service.sock, lib, service.root)
-    assert third.final.code == "REWRITE" and "remembered" not in third.final.reason
+    assert third.final.code == "REWRITE" and not third.final.reason.startswith("remembered")
     assert [e["answer"] for e in service.events("request")] == ["queued", "fail", "queued"]
 
 

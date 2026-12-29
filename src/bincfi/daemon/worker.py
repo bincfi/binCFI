@@ -154,7 +154,7 @@ def _job(fd, wfd, root, build_id, name, estimate, code, options, prefetch) -> in
             say({"stage": what, "share": share})
 
     try:
-        with store.module_lock(root, build_id, waiting=lambda: stage("waiting for another writer", 0.0)):
+        with store.module_lock(root, build_id, waiting=lambda: stage("waiting", 0.0)):
             dst = store.lookup_id(root, build_id)
             if dst is not None and not store.outdated(dst):  # published while it waited
                 say({"done": str(dst)})
@@ -189,6 +189,8 @@ def _rewrite_failed(root, build_id, name, data, exc, fail) -> int:
     import hashlib
 
     reason = str(exc).strip().splitlines()[-1] if str(exc).strip() else type(exc).__name__
+    for prefix in (f"{name}: ", f"{os.path.realpath(name)}: "):  # the loader's message names the module
+        reason = reason.removeprefix(prefix)
     try:
         store.record_failure(root, build_id, reason, name, hashlib.sha256(data).hexdigest())
     except OSError:
