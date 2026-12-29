@@ -111,16 +111,21 @@ def test_auto_manifests():
 
 
 def test_perl_brings_its_xs_modules():
-    """Prewarm of the system perl predicts its XS modules, with or without libperl.so (DEP-15:
-    Ubuntu's perl has none, and a Perl script's XS modules were missed: shasum's Digest::SHA,
-    run-mailcap's Encode)."""
-    perl = shutil.which("perl")
-    if perl is None:
-        pytest.skip("needs perl")
-    got = {os.path.realpath(p) for _, p in deploy.prewarm_modules([Path(perl)], discover=True,
+    """Prewarm of the system perl predicts the XS modules that perl loads, with or without libperl.so
+    (DEP-15: Ubuntu's perl has none, and a Perl script's XS modules were missed: shasum's
+    Digest::SHA, run-mailcap's Encode). The system perl by its path, not the first on PATH (a
+    perlbrew perl), and its Fcntl.so as it loads it, so a distro copy cannot stand in for it."""
+    perl = Path("/usr/bin/perl")
+    if not perl.exists():
+        pytest.skip("needs /usr/bin/perl")
+    run = subprocess.run([perl, "-MFcntl", "-e", 'print "$_\\n" for @DynaLoader::dl_shared_objects'],
+                         capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+    fcntl = [line for line in run.stdout.splitlines() if line.endswith("/Fcntl.so")]
+    if run.returncode != 0 or not fcntl:
+        pytest.skip("/usr/bin/perl has no dynamic Fcntl module")
+    got = {os.path.realpath(p) for _, p in deploy.prewarm_modules([perl], discover=True,
                                                                    memory=discover.Memory()) if p is not None}
-    xs = [p for p in got if "/auto/" in p and p.endswith(".so")]
-    assert any(p.endswith("/Fcntl/Fcntl.so") for p in xs), sorted(got)
+    assert os.path.realpath(fcntl[0]) in got, sorted(got)
 
 
 def test_siblings_of_a_named_program(tmp_path):
