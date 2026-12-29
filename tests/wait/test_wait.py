@@ -24,6 +24,8 @@ import pytest
 
 from bincfi import store
 from bincfi.daemon import protocol as P
+from tests.conftest import SYSTEM_LIBC
+from tests.system import GLIBC_COMPANIONS
 from tests.wait import client
 from tests.wait.conftest import Service, clean_env, jobs_done, system_lib
 from tests.wait.test_service import KCFI_LIB
@@ -127,14 +129,20 @@ def debug_loader(tmp_path_factory):
 
 
 class WaitRuntime:
-    """A store seeded with the session's rewritten libc, a bincfid on it, and wait mode."""
+    """A store seeded with the session's rewritten libc, a bincfid on it, and wait mode.
+
+    libc (and the glibc companions of older systems) only: the session store also holds what
+    earlier tests put there, which would turn this module's misses into hits."""
 
     def __init__(self, cfi_runtime, d: Path, *options: str):
         self.rt = cfi_runtime
         self.dir = d
         self.root = d / "store"
-        src = cfi_runtime.store / store.FORMAT_DIR
-        shutil.copytree(src, self.root / store.FORMAT_DIR)
+        for lib in (SYSTEM_LIBC, *GLIBC_COMPANIONS):
+            bid = store.read_build_id(lib)
+            dst = store.path_for(self.root, bid)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(store.path_for(cfi_runtime.store, bid), dst)
         self.sock = str(d / "s.sock")
         self.service = Service(self.root, self.sock, "--loader", str(cfi_runtime.short_loader), *options)
 

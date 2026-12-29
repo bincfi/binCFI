@@ -1410,7 +1410,7 @@ static i64 exec_follow(struct state *s, const char *path, char *const *argv, cha
         return sc3(SYS_execve, path, argv, envp);
     }
     int runs = may_execute(path) && (!interp || may_execute(interp));
-    char note[100];
+    char note[WAIT_REASON_LEN + 4]; /* " (" why ")" */
     note[0] = 0;
     if (s->mode == MODE_WAIT && s->follow == FOLLOW_ON && runs && (cls == X_MISS || cls == X_NOCOPY)) {
         /* Its copy from bincfid; without one it runs as it is, as in deny mode (D1). */

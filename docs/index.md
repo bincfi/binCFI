@@ -66,7 +66,9 @@ Release 0.3.0. binCFI is **a research prototype, not yet for production use**:
 - It has known self-protection gaps: an exploit that can already make policy-compliant calls with
   chosen arguments can turn the checks off ([system calls](syscalls.md) §9). The fixes are planned
   for milestone M7.
-- Next: rewriting on demand through a background service (M6), then hardening and evaluation (M7).
+- Since 0.3.0, the main branch also rewrites on demand: in `wait` mode a per-user service, `bincfid`,
+  rewrites a module the store lacks while the process waits ([user guide](usage.md), section 5).
+- Next: hardening and evaluation (M7).
 
 Report vulnerabilities privately, as described in
 [SECURITY.md](https://github.com/bincfi/binCFI/blob/main/SECURITY.md).

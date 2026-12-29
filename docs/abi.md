@@ -105,9 +105,30 @@ sudo bincfi install-loader      # the loader serves this binCFI's interfaces
 bincfi prewarm PROGRAM...       # remakes the copies whose interfaces changed (--refresh: all others too)
 ```
 
+## bincfid's protocol: an interface outside copies
+
+In `wait` mode the loader talks to `bincfid` (docs/design.md, M6), which comes from the user's
+binCFI while the loader is system-wide: the two may come from different binCFIs, as a loader and
+a copy may. The protocol has its own range, `PROTO_MIN`-`PROTO_CUR` in
+`src/bincfi/daemon/protocol.py`, the one source of its numbers and layouts; rt.c's `waitc.c` is
+compiled with them (`protocol.cflags`) and asserts its structures' sizes against them.
+
+- Every message carries `proto`; the service answers a request outside its range with
+  `FAIL VERSION`, and the loader denies the module with that reason (wait mode's rule, D1).
+- A change a loader of the previous version can still follow (a new reply field at the end, a new
+  `FAIL` code) bumps `PROTO_CUR`; a change it cannot follow also sets `PROTO_MIN` to it.
+- The request carries the loader's header format and its interface ranges, so the service never
+  makes a copy that loader would refuse: it answers `FAIL INTERFACE` ("loader from another
+  binCFI: `sudo bincfi install-loader`") instead. The copy itself is checked by the loader as a
+  store file is (the interface vector above), so the protocol never decides which copy runs.
+
+The protocol is not part of a copy: changing it never bumps the header format or a field of the
+interface vector.
+
 ## History
 
 | Date | Format / field | Version (MIN-CUR) | Kind | Why |
 |---|---|---|---|---|
 | 2026-12-26 | format 12, every field | 1-1 | new | the interface vector replaces "same format" as the rule; the JIT record of 28 bytes (static zones, cases.md JIT-17/18) and everything before it are version 1 |
 | 2026-12-26 | `jit` | 1-2 | additive | V8's copy asks the loader about the changed return address of one function (shadow stack op 11, cases.md JIT-26); copies of version 1 never ask, and report the violation as before |
+| 2026-12-29 | bincfid's protocol | 1-1 | new | `wait` mode (M6): the loader asks the user's service for a missing copy |

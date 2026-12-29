@@ -60,7 +60,7 @@ The loader is a rewrite of one build of `ld.so`. When the package manager upgrad
 binCFI: WARNING: the binCFI loader is stale (made from another build than /lib64/ld-linux-x86-64.so.2): run `sudo bincfi install-loader`
 ```
 
-Under `BINCFI_UNINSTRUMENTED=deny`, a stale loader refuses to run anything.
+Under `BINCFI_UNINSTRUMENTED=deny` or `wait`, a stale loader refuses to run anything.
 
 On distributions without apt (dnf, zypper), run `sudo bincfi install-loader` after each glibc update. It always rewrites the loader (about 2 seconds), so there is nothing to check first.
 
@@ -271,7 +271,7 @@ loader /lib64/ld-bincfi64.so.2: installed; store /home/you/.cache/bincfi/store
 | `warn` (default) | Load the original and print one warning for each module. The program then crashes at its first transfer between that module and a rewritten one. |
 | `quiet` | The same, silently. |
 | `deny` | Stop before any of that module's code runs (exit status 127). |
-| `wait` | Planned: ask a background service to rewrite the module, then load it. For now it behaves like `warn`. |
+| `wait` | Ask your rewriting service, `bincfid`, for a copy and wait while it is made; if none can be had, stop as `deny` does. See "Rewriting on demand" below. |
 
 For example, with libcrypto missing from the store:
 
@@ -291,6 +291,74 @@ Use `deny`: it says which module is missing and stops cleanly. `warn` only names
 - `BINCFI_LOG=/path/to/file`: a file, each line tagged with the process id.
 
 Without a system log (a minimal container), warnings on a non-terminal are dropped, as they are when the system log isn't keeping up: the loader never waits for it. Set `BINCFI_LOG` there.
+
+### Rewriting on demand: `wait` mode and `bincfid`
+
+In `wait` mode a program runs protected without a prewarm. When a module it loads has no copy in the store, the loader
+asks `bincfid`, a service of your own user, to rewrite it, and the process waits until the copy is ready. Copies go into
+the store, so each module is rewritten once: the next run, and every other program using it, finds it there and never
+talks to the service.
+
+```bash
+bincfi daemon start                          # in the background; or: bincfi daemon enable (systemd, see below)
+BINCFI_UNINSTRUMENTED=wait bincfi run lynx -dump https://example.org/
+```
+
+The first run of a program pays for its rewrite: libc takes about 25 seconds, most libraries a second or less. While a
+process waits on a terminal for longer than a second, a line shows what is happening, and is erased when the copy is
+ready:
+
+```
+binCFI: instrumenting libc.so.6: analyzing 40%, 12 s
+```
+
+Off a terminal the wait is silent. The service also rewrites what a requested module loads (its `DT_NEEDED`
+libraries), so most of a program's libraries are ready, or under way, before the loader asks for them; `--no-prefetch`
+turns that off.
+
+**When no copy can be had**, the process stops as in `deny` mode, before any of the module's code runs, and the
+message says why:
+
+```
+binCFI: denied: not instrumented: /usr/lib/x86_64-linux-gnu/libfoo.so.1 (bincfid unavailable: start it with `bincfi daemon start`)
+binCFI: denied: not instrumented: /usr/lib/x86_64-linux-gnu/libfoo.so.1 (rewrite failed: ...)
+```
+
+A module the rewriter refused is remembered (`bincfi store ls` lists it): the next request is answered at once.
+`bincfi store forget FILE` clears it, for example after a binCFI update. A library that does not exist, or that is not
+an x86-64 ELF library, is not binCFI's business: the program sees exactly what it would without binCFI (`dlopen`'s
+error, ld.so's search of the next directory). A child program without a copy is asked for too; if none can be had, it
+runs unprotected, with the warning, as in `deny` mode.
+
+**If the service stops** (`bincfi daemon stop`, a crash, a restart), nothing protected is lost. A process whose modules
+are in the store never needs it. A rewrite under way runs on by itself and puts its copy in the store; a process waiting
+for it waits on, then takes the copy. A process that needs a new module while the service is down, with no rewrite of
+that module running, is denied at once, with the message above. `bincfi daemon stop` lets running rewrites finish;
+`--abort` ends them too (to free their memory), and the processes waiting for them are denied.
+
+**Running it with systemd.** `bincfi daemon enable` installs two user units, `bincfid.socket` and `bincfid.service`
+(in `~/.config/systemd/user/`), with the full path of this `bincfi`: systemd then starts the service at the first
+request, and holds the socket while it restarts. `bincfi daemon disable` removes them. Without a user systemd (WSL
+without systemd, containers), use `bincfi daemon start`, which runs it in the background until you stop it.
+
+| Command | Purpose |
+|---|---|
+| `bincfi daemon run\|start` | Serve in the foreground, or start it in the background (if the systemd units are enabled: start the socket). `-j N`: rewrites at once; `--no-prefetch`. |
+| `bincfi daemon stop [--abort] [--timeout S]` | Stop it: it answers the processes waiting now for `S` seconds (default 10), as their rewrites finish. |
+| `bincfi daemon status [--json]` | Whether it runs, its rewrites with their progress, and the processes waiting. |
+| `bincfi daemon log [-f] [-n LINES]` | Its log (`<store>/bincfid.log`): every request, hit, rewrite and failure. |
+| `bincfi daemon enable\|disable` | Install or remove the systemd user units. |
+
+**Its socket** is `$BINCFI_SOCKET` if set, otherwise `bincfi/bincfid.sock` in your runtime directory
+(`$XDG_RUNTIME_DIR`, or `/run/user/UID`), otherwise, without one (no login session), `<store>/tmp/bincfid.sock`. The
+loader and `bincfi daemon` follow the same rule, so they meet without settings. A service serves one store, the one
+given to `bincfi daemon` (or `$BINCFI_STORE`); a process with another store set gets no copies from it.
+`BINCFI_WAIT_TIMEOUT=S` limits how long a process waits in all (default: no limit; a service that stops answering
+for 30 seconds is given up sooner).
+
+**Safety.** The loader checks every copy the service sends as it checks store files: owned by you, not writable by
+others, made for this loader, and of the module it opened. It talks only to a service running as your own user, and
+the service only to processes of your user. Set-id programs ignore the environment, so they never use `wait` mode.
 
 ### Programs it starts, and code it generates
 
@@ -422,9 +490,10 @@ An override applies to the store copy of the original you name. The store copy i
 
 - **Location:** `$BINCFI_STORE` if set, otherwise `$XDG_CACHE_HOME/bincfi/store`, otherwise `~/.cache/bincfi/store`. Every command takes `--store DIR`.
 - **Lookup:** copies are found by the original's **build-id**, a hash the linker records in each file. `bincfi store path FILE` shows a file's copy.
-- **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it. Run `bincfi prewarm` again for your programs after an upgrade.
+- **Library upgrades:** an upgraded library has a new build-id, so its old copy is never used for it. The new version is simply missing from the store: `deny` stops the program with a message, `warn` loads the original with a warning and the program crashes at its first transfer through it, and `wait` has it rewritten. Run `bincfi prewarm` again for your programs after an upgrade, or `bincfi store refresh`, which rewrites the new files at the paths of the store's originals (`-n`: only list them).
 - **Pinned copies:** a copy written with `rewrite -o` keeps the program's code from when it was made. Rewrite it again after the program is upgraded.
 - **Permissions:** the loader ignores store files that aren't regular files owned by you (or root), or that are writable by their group or by others.
+- **Looking after it:** `bincfi store ls` lists every copy with its original's path, and the remembered failures; `bincfi store verify [FILE...]` checks each copy's header and its sha256 against what was recorded when it was made; `bincfi store gc [-n]` removes copies of other formats, copies whose originals are gone, and unfinished files (not while `bincfid` runs); `bincfi store forget FILE...` removes one module's copy and its failure entry. Every writer of the store (`prewarm`, `store put`, `bincfid`) takes a lock per module, so two of them never make the same copy at once.
 - **New binCFI versions** may change an interface between the loader and rewritten copies. Every copy records the version of each interface it uses, and the loader runs only copies whose versions it serves; it ignores the others with a message that says what to update ("needs a newer loader: run `sudo bincfi install-loader`", or "made by an older binCFI: run `bincfi prewarm`"). After updating binCFI, run `sudo bincfi install-loader`, then `bincfi prewarm` your programs: it remakes only the copies whose interfaces changed (after a change to the JIT interface, only JIT engines' copies). Add `--refresh` to also remake copies another binCFI made, which brings them fixes that changed no interface. `bincfi audit PROGRAM` shows copies that need prewarm, and whether the installed loader was made by this binCFI. [abi.md](abi.md) explains the rules.
 
 ## 9. Limitations (current version)
@@ -432,7 +501,7 @@ An override applies to the store copy of the original you name. The store copy i
 The system calls binCFI intercepts, and those it leaves alone, are listed in [syscalls.md](syscalls.md).
 
 - **A copy runs only under binCFI**, among rewritten modules: its original code isn't executable. Under another loader it crashes at once; in `warn` or `quiet` mode, an uninstrumented library crashes the program at its first call into or return to rewritten code. Use `deny` and `bincfi prewarm` (section 5).
-- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode; see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is protected with its parent's store, but in the default mode (`warn`) and following (`follow`), since its environment has no `BINCFI_*` setting.
+- **Children that aren't ready** (no store copy, set-id, `execveat` on a descriptor) run unprotected, in every mode (in `wait` mode, a child without a copy is asked for first); see section 5. binCFI protects the process itself; protecting what it starts is best effort ([syscalls.md](syscalls.md) §8). A child started with an empty environment (`env -i prog`) is protected with its parent's store, but in the default mode (`warn`) and following (`follow`), since its environment has no `BINCFI_*` setting.
 - **binCFI's own memory isn't yet protected from the program it guards.** An exploit that can already make policy-compliant calls with chosen arguments (`madvise`, `mprotect`, writes through `/proc/self/mem`) can turn the checks off. The fix is planned for M7 ([syscalls.md](syscalls.md) §9).
 - **Generated code** (JITs) isn't supported, except PCRE2's, Python's perf trampolines, PHP's opcache JIT and V8 (Node.js 18 and later) in programs opted in with `bincfi jit enable` (section 5); PHP's and Node's known gaps and what has not been tested are listed in [jit-status.md](jit-status.md): `deny` mode refuses it, and in `warn` mode it crashes when it returns into rewritten code. libffi closures (ctypes callbacks) are supported, as signal handlers too.
 - **In a program opted in to a JIT engine,** binCFI checks how control enters JIT code and how it leaves, not the JIT code itself, which runs natively: its own indirect jumps and calls, its system calls, and a return to any address it computes are unchecked (a corrupted pointer it loads can reach any of binCFI's translated code; the shadow stack catches such a call at its first return). One function of V8, `CheckStackGuardState`, may also return to another address in V8's JIT memory than the one it was called from, because V8 moves its code while it runs (cases.md JIT-26). The pages of the engine's modules that hold its entries are executable in that program's processes, original code included: 4 for PCRE2, 1 for Python; for PHP most of the program's (590 of 821 pages for Ubuntu 24.04's php8.3, the VM's handlers and every function PHP's modules can hand the JIT) and of its extensions'. Python's `-X perf_jit` and its experimental JIT stay refused.
@@ -480,6 +549,8 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
 | `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
+| `bincfi store ls\|verify\|gc\|forget\|refresh` | List the store, check its copies, remove what is no longer needed, forget a module, rewrite upgraded originals (section 8). |
+| `bincfi daemon run\|start\|stop\|status\|log\|enable\|disable` | The rewriting service of `wait` mode (section 5). |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
 | `bincfi jit enable\|disable\|status [PROG] [ENGINE...]` | Let a program's JIT engines (PCRE2, Python's perf trampolines, PHP's opcache, V8) make JIT code, or stop it. |
@@ -492,3 +563,5 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `BINCFI_LOG=stderr\|syslog\|FILE` | Where the loader's messages go. By default a warning goes to stderr on a terminal, else to the system log; a message that stops the program goes to stderr in any case. |
 | `BINCFI_SYSLOG=SOCKET` | The system log's socket (default `/dev/log`). |
 | `BINCFI_STORE=DIR` | Use another store. |
+| `BINCFI_SOCKET=PATH` | `wait` mode: the service's socket (section 5). |
+| `BINCFI_WAIT_TIMEOUT=S` | `wait` mode: the longest a process waits for copies, in seconds (default: no limit). |

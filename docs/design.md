@@ -146,6 +146,10 @@ Also:
 - `bincfi audit <prog>` is a static pre-run check: `DT_NEEDED` dependencies plus a manifest of known `dlopen` targets, compared against the store.
 
 ### `wait` mode: the `bincfid` service (design)
+*As built in M6 (2026-12-29); see the M6 section for what changed from this design and why: no snapshot, D1 (deny, not
+`warn`, when no copy can be had), jobs that outlive the service, a selectors loop with forked jobs instead of threads and a
+pool, and the store layout of "Deployment" kept, with `meta/`, `failed/` and `tmp/lock/` beside it.*
+
 **Role.** There is one service per user. It receives "instrument this file" requests from the instrumented ld.so in `wait` mode, and from the CLI (`prewarm`, `run`, `status`). It turns them into rewrite jobs, writes the results into the store, and replies. It never touches original files. While it's running it is the only thing that writes to the store; without it, `bincfi prewarm` writes directly, using the same lock and rename rules.
 
 ```
@@ -241,7 +245,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
 - **Checked jumps:** every jump routine returns to the translation of the target it checked with `ret $128` (M5b item 3 had the site run the jump again into the overlay).
 - **JIT engines (header format 10; the JIT record since 11):** the one exception. In a JIT engine's copy, the first 5 bytes of each static function its JIT code may call become a jump to a gate, and in processes whose program enables the engine the pages holding them are made executable (see "JIT engines"). Every other module, and every module in every other process, is as above.
 
-**Consequences (user decision, 2026-12-21: fail closed).** A copy needs binCFI's runtime: under a stock loader it faults at its entry point (`--keep-interp` was removed). In warn and quiet mode an uninstrumented module is reported when it is mapped, and its first native entry into a rewritten module (a call, a return, a callback) faults; generated code returning into rewritten code faults too (JIT code is supported only from the engines of "JIT engines", in programs opted in). Deny mode is the configuration binCFI supports. `wait` mode's fallback to `warn` (M6) inherits this: a module the service cannot provide makes the process fault later instead of stopping it; whether the fallback should be `deny` is decided with M6. A static program's dynamically linked children are not followed: they run as they are.
+**Consequences (user decision, 2026-12-21: fail closed).** A copy needs binCFI's runtime: under a stock loader it faults at its entry point (`--keep-interp` was removed). In warn and quiet mode an uninstrumented module is reported when it is mapped, and its first native entry into a rewritten module (a call, a return, a callback) faults; generated code returning into rewritten code faults too (JIT code is supported only from the engines of "JIT engines", in programs opted in). Deny mode is the configuration binCFI supports. `wait` mode is deny mode except that a store miss first goes to the service (M6, D1, user decision 2026-12-28): a module the service cannot provide stops the process before it is mapped, with the reason. A static program's dynamically linked children are not followed: they run as they are.
 
 **Before format 6: the overlay** (M2 to M5b). The rewritten copy's original `.text` held a `jmp` to the translation at every valid target (or a `jmp rel8` to an island), with the remaining reachable bytes `int3` (`--original-code int3`) or kept (`keep`). It served signal handlers, `sa_restorer`, vDSO returns and native returns from unrewritten code, and from M5b the re-run of checked jumps. On the app suite's 561 modules it changed 99.27% of the original code; 9.75% was relied on, 9 targets had no room for an entry, and data inside code that the sweep decoded as reachable could be overwritten (cases.md, OVL-1 to OVL-4 and "Known gaps after M5b").
 
@@ -269,7 +273,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
 | **M5e** (done) | **Every glibc from 2.28 to the current one** (docs/compat.md) | binCFI runs, and its suites pass, inside the official images of RHEL 8–10, Debian 11–13, Ubuntu 20.04–26.04, Amazon Linux 2023, openSUSE Leap 15.6 and Fedora 29–45 (glibc 2.28–2.44, GCC 7–16), with the loader installed there. The suites are the default suite, apps and pairing, coreutils `make check` and libstdc++'s test suite in both launches. Programs built against glibc 2.17 (manylinux2014) and 2.28 pass in every newer root. Every version-specific fix has a cases.md entry and a test. Every way a code address passes between a process and the kernel has a rule and a test (docs/syscalls.md §0). Copies carry translated FDEs, so unwinding through signal frames works (cases.md LDR-17 to LDR-20, moved here from M5d's D5); rseq critical sections run with translated descriptors (LDR-25). CI tests tier 1 weekly. |
 | **M5d** (done) | **A software shadow stack that works like CET's** | Returns are strict: every call pushes an entry, returns match them in order, and no return falls back to the RET table. binCFI follows `setjmp`/`longjmp`, contexts, `vfork`, signals and C++ unwinding with its own versions of glibc's, libgcc's and the kernel's CET logic, anchored on exported entry points, public structure layouts and the patterns P1 to P12 (docs/compat.md). A signal-frame token also makes `rt_sigreturn` accept only the translated RIP the kernel saved (SROP). Coroutine switches that load a stack pointer passed to them (boost.context's: PHP's fibers) are followed, a shadow stack region per stack (cases.md SS-14); another stack switch is admitted with a rewrite warning and fails closed; `%gs` writers are refused. Every suite passes on every root with no table-checked return (there is none). Deferred: D6 (inline vDSO checks) and D8 (hardware CET on; copies carry no SHSTK marker, so it is never on in a binCFI process). |
 | **JIT** (v1) | **JIT engines: PCRE2 and CPython's perf trampolines** | In a program the deployer opts in (`bincfi jit enable`), PCRE2 and `python3 -X perf` make and run JIT code in deny mode; every other process, and every other module, is strict as before. JIT code enters static code only at enumerated targets of its engine, through 5-byte entries (the only change to original code), and static code enters JIT code only from its engine's modules. HAProxy's regexes, PHP's `preg_*` and `python3 -X perf` work; PCRE2's test data gives the same output with and without binCFI; the engines verify in every root that has them. |
-| **M6** | **`bincfid` and `wait` mode** | Starting from an empty store, `BINCFI_UNINSTRUMENTED=wait bincfi run lynx …` instruments everything on demand (including NSS modules loaded with `dlopen`) and passes. With the service stopped, it falls back to `warn` with a clear message. Killing the service mid-rewrite is detected by the heartbeat timeout. Concurrent requests for the same library are done once. Requests from another uid, a tampered store file, a build-id mismatch and a setuid program are all rejected. Exec'd children (M5) also get instrumented on demand. |
+| **M6** (done) | **`bincfid` and `wait` mode** | Starting from an empty store, `BINCFI_UNINSTRUMENTED=wait bincfi run lynx …` instruments everything on demand (including NSS modules loaded with `dlopen`) and passes. With the service stopped, the process stops as in deny mode, with a message naming the cause; a missing module behaves as without binCFI (D1, 2026-12-28). Killing or stopping the service mid-rewrite costs the waiting process nothing: the job finishes and the process takes its copy. Concurrent requests for the same library are done once. Requests from another uid, a tampered store file, a build-id mismatch and a setuid program are all rejected. Exec'd children (M5) also get instrumented on demand. |
 | **M7** | Hardening and evaluation | **binCFI's own memory is protected from the process (self-protection, see the M7 section): every attack in `tests/security/test_tamper.py` ends in a tamper report or a violation.** **The full app suite passes, including gimp, lyx, evince and gedit.** Benchmarks: sqlite speedtest1, Lua, Python, nginx with `wrk`. Report of the AIR metric, ROP-gadget reduction, overhead and size. |
 | **P2** | *(deferred)* C++ performance | To be planned after M7. |
 
@@ -599,30 +603,89 @@ Eval C07: `node` stopped at start-up under binCFI, with or without `--jitless`, 
 7. **Measured under binCFI (deny mode, opted in), on all 10 roots with Node 18 or later** (Node 18.19 to 22.22: Debian 12 and 13, Ubuntu 24.04 and 26.04, Rocky 8, 9 and 10, Amazon Linux 2023, openSUSE Leap 15.6, Fedora 45; libnode and `node` programs): eval C07's workload (TurboFan, regular expressions, `vm`, workers, WebAssembly with an out-of-bounds trap) gives the same output and exit status as natively, with default flags and with `--jitless`. Node 22 needed the blob landing pad of item 5 (before it: "rt_sigreturn to an original address that is no CALL or RET target"). Node's own tests (`test/parallel`: vm, worker, wasm, zlib, crypto, fs, streams, http, child processes, timers, ... by name prefix), each run natively and under binCFI: Node 18 (Ubuntu 24.04) 1,561 tests, Node 20 (Debian 13) 1,632, Node 22 (Ubuntu 26.04) 1,715; every test ends with the same exit status as natively (1,552, 1,618 and 1,706 pass both ways). Found by this run, general: Debian 13's Brotli decoder (cases.md JT-20).
 8. **Tests:** `tests/unit/test_v8.py` (the blob's facts: both accessor forms, the address form, an unreachable stub; the engine module: A without exports, the zone), `tests/e2e/test_jit_v8.py` (a stand-in libnode: a computed call into the blob that calls a runtime function; JIT code tail-calling a builtin; a trap in the blob and one in JIT code resumed at the blob's landing pad; a handler sending ordinary code there; not opted in).
 
-### M6: `bincfid` and `wait` mode
-1. `src/bincfi/daemon/`, one module per component of the design above:
-   - `protocol.py`: message encoding and fd passing with `socket.send_fds`/`recv_fds`; Python 3.12 supports `SOCK_SEQPACKET` and `SO_PEERCRED` (checked).
-   - `listener.py`: lock, socket, `LISTEN_FDS`.
-   - `jobs.py`: keys, joining in-flight jobs, failure cache.
-   - `scheduler.py`: priorities and dependency prefetch.
-   - `worker.py`: rlimits, clean environment, verify-then-rename.
-   - `store.py`: shared with the CLI and with the path rule in `runtime/ldso/rt.c`.
-   - `cli.py`: `daemon`/`store` subcommands.
-   - `packaging/systemd/bincfid.{socket,service}`.
-2. `runtime/ldso/waitc.c` (freestanding client):
-   - `socket`/`connect`; `ENOENT`/`ECONNREFUSED` means fall back to `warn`.
-   - `sendmsg` with the original's fd.
-   - A `poll` loop with the heartbeat and overall timeouts, and the optional progress line.
-   - Checks on `SO_PEERCRED`, and on the returned fd and its build-id.
-   - On success, swap the fd into ld.so's `openat` result.
-3. Tests (`tests/wait/`):
-   - **Basics:** empty store with the service running (lynx, coreutils).
-   - **Failures:** service stopped; service killed during a job; a leftover socket file after a crash; socket activation.
-   - **Concurrency:** 8 processes at once asking for the same library (rewritten once); dependency prefetch measurably reducing total wait for a program with many libraries; the failure cache answering immediately.
-   - **Consistency:** the original replaced (as `apt` would) during a job, with the snapshot keeping the result consistent.
-   - **Safety:** the attacker cases from the M6 exit criteria; setuid (`AT_SECURE`) ignoring everything.
-4. Optional: `bincfi watch` (inotify) to refresh stale store entries after `apt upgrade`. It would only queue prewarm jobs into the same service.
-5. Upgrades (component 13): re-prewarm the libraries an upgrade replaced (the loader itself is refreshed by the apt hook, done 2026-12-19).
+### M6: `bincfid` and `wait` mode (done 2026-12-29)
+*As built. The plan, with the user's decisions, is ~/bincfi-m6/plan.md (approved 2026-12-28).*
+
+`BINCFI_UNINSTRUMENTED=wait`: a module the store lacks is asked of the user's `bincfid`, and the process waits while it
+is rewritten. A store hit never connects.
+
+**Decisions (user, 2026-12-28)**
+- **D1: when no copy can be had.** The original exists and no copy can be had (the rewrite failed, now or in the
+  failure cache; a reply that fails the checks; the service not running, or stopped and the client's recovery found no
+  copy): **denied**, as in deny mode, in `rt_mmap` before the module is mapped, with the cause in the message
+  (`denied: not instrumented: PATH (bincfid unavailable: start it with ...)`, `(rewrite failed: REASON)`). The original
+  does not exist or cannot be opened, or ld.so rejects it: **transparent**: the real `openat`'s error is returned before
+  any binCFI logic, a file that is not an x86-64 ELF module gets no request, and the descriptor ld.so reads is left as it
+  was (the service and the job use `pread` only), so ld.so's own checks and search order are unchanged. Exec'd children
+  follow deny mode's rule: one without a copy runs as it is, with the warning. The consequence, accepted with the
+  decision: an optional `dlopen` plugin binCFI cannot rewrite stops the whole process.
+- **No snapshot (design component 3 removed).** A snapshot is one more file per job to remove afterwards, and takes
+  space while it exists. The job reads the original once through the descriptor the request carried (the service holds
+  it; the job inherits it), and every later use (build-id, interpreter, analysis, sha256 for meta) works on those bytes:
+  `store.put` and `rewrite` take the bytes plus a name. The descriptor covers replacement by rename (dpkg, rpm, `ld`,
+  `install`), files the service could not open by path, and a job outliving the service. Accepted gaps: an in-place
+  write to the original while the job waits (a changed build-id makes the loader refuse the copy; an unchanged one is
+  "Known gaps"' edits after linking), and a failed job's input is not kept (the failure entry records path and sha256).
+- **Minimum impact when the service stops, at any time.** The service only makes missing copies:
+  1. a store hit never connects;
+  2. a job runs in its own session with no death signal, holds the module's lock (`tmp/lock/<build-id>`) while it
+     works, enforces its own limits (`RLIMIT_AS` max(4 GiB, 4x the estimate), an alarm at max(10 min, 10x the expected
+     time)) and publishes atomically, so a service killed mid-job loses nothing (`KillMode=process` in the unit);
+  3. when the connection breaks, goes silent for 30 s, or the service answers `FAIL STOPPED`, the client looks in the
+     store, waits while the module's lock is held, then reconnects once; only then is it denied;
+  4. a process arriving while the service is down waits on a held lock too, and is otherwise denied at once;
+  5. under socket activation systemd holds the socket across restarts, and a new service adopts running jobs through
+     their locks;
+  6. `bincfi daemon stop` answers the clients waiting now as their jobs end (until `--timeout`); `--abort` also ends the
+     jobs (SIGTERM: they remove their unfinished files);
+  7. only a rewrite error goes into the failure cache, never a job killed by a signal, its own alarm, or short of
+     memory or disk;
+  8. start-up cleanup removes only unfinished copies whose lock is free.
+
+**Decided within the design**
+1. Store: nothing new depends on the format number. Copies stay at `<store>/f<FORMAT>/<2 hex>/<rest>` (Python names it
+   only through `store.path_for`/`FORMAT_DIR`, rt.c through `STR(FORMAT)`; a unit test greps for literals). New, at the
+   store root, keyed by build-id: `meta/<build-id>.json` (the original's paths and sha256; the copy's format, made_by,
+   sha256), `failed/<build-id>` (ignored once made_by differs), `tmp/lock/<build-id>`, `tmp/service.lock` and
+   `bincfid.log` (JSON lines). The design's `v<version>-<config>/` trees were replaced by the interface vector
+   (2026-12-26).
+2. Files without a build-id: `FAIL NOBUILDID` (so: denied). 1 of 2,469 ELF files here lacks one (`/usr/bin/snap`).
+3. One store per service (`FAIL STORE` for another); the request carries the loader's header format and interface
+   ranges, and a copy that loader would refuse is answered `FAIL INTERFACE` (the copy stays in the store).
+4. Every writer of a copy goes through `store.put`: the module's `flock`, a re-check for a copy published meanwhile,
+   the copy verified before the rename (`PT_BINCFI`, format, build-id, a vector the loader serves), fsync, meta.
+   `store.relax` (overrides) and `jit optin.apply` take the same lock. A lost race costs duplicate work only.
+5. The service is one thread: a `selectors` loop over the socket, the connections, and each job's pipe and pidfd
+   (forking a threaded Python process is unsafe). Jobs start by priority (a process stopped in ld.so, then one about to
+   start a program, then prefetch) within prewarm's memory budget and job count.
+6. Prefetch: the job first reports the module's `DT_NEEDED` closure (`deploy.dependencies`); the misses are queued at
+   the lowest priority, and a real request joins and raises them.
+7. Progress: PROGRESS every second; the loader draws `binCFI: instrumenting libc.so.6: analyzing 40%, 12 s` on fd 2
+   only when it is a terminal and the wait has passed a second, and erases it (LDR-29).
+8. Socket: `$BINCFI_SOCKET`; else `<runtime dir>/bincfi/bincfid.sock`, the runtime directory being `$XDG_RUNTIME_DIR`
+   or `/run/user/<uid>`, whichever exists (the systemd unit's `%t`); else, without one (no login session: WSL without
+   a user systemd, cron, containers), `<store>/tmp/bincfid.sock`. Under `AT_SECURE` the environment is ignored, so such a
+   process is not in wait mode.
+9. Exec following passes `--bincfi-wait SOCKET` beside `--bincfi-store`, so an `env -i` child keeps waiting; a child
+   without a copy is asked for (`EXEC`) in the parent, before the exec.
+10. The service and its jobs drop `BINCFI_*` from their environment.
+11. Item 12 of the design (the loader in the store) is obsolete: the loader is system-wide. `bincfi watch` is not
+    built; `bincfi store refresh` rewrites, on demand, the files now at the paths meta recorded.
+
+**Pieces:** `src/bincfi/daemon/` (protocol.py: the wire format and the `-D` flags of waitc.c; listener.py; jobs.py;
+scheduler.py; worker.py; service.py; cli.py; systemd/ the user units), `runtime/ldso/waitc.c` (included by rt.c; under
+2 KB of stack, no state written: it runs in vfork children), the rt.c hooks (`rt_openat`/`wait_in`, `report_original`,
+`static_main`, `exec_follow`, `wait_settings`), store.py (`put`, locks, meta, failure cache, `gc`, `refresh_candidates`),
+`bincfi daemon run|start|stop|status|log|enable|disable` and `bincfi store ls|verify|gc|forget|refresh`.
+
+**Tests:** `tests/wait/test_service.py` (the service through a Python client: answers, refusals, the failure cache,
+done-once, prefetch, killed service and job, stop and abort, another uid, one service per socket and store, leftover
+socket and start-up cleanup, the CLI, socket activation, the original replaced by rename during its job) and
+`tests/wait/test_wait.py` (whole processes: an empty store with ls, getent's NSS modules and iconv's gconv modules;
+D1's deny and transparency; exec'd children; a static program; the service killed, stopped (SIGSTOP), stopped by
+`daemon stop`, a job killed, a process arriving while it is down; 8 processes at once; the loader refusing bad replies
+and a service of another user; a setgid program making no request; the default socket; a systemd restart, opt-in with
+`BINCFI_TEST_SYSTEMD=1`). `uv run pytest --apps --wait tests/apps` runs the app suite from an empty store in wait mode.
 
 ### M7: Hardening and evaluation
 1. **Self-protection** (from the M5 review, 2026-12-19; deferred to M7 by the user because it is independent of M5). The current gaps are listed in docs/syscalls.md §9.

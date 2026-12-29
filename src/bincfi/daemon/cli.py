@@ -213,8 +213,15 @@ def _stop(args, root: Path, sock: str) -> int:
         return 1
     if systemd:
         _systemctl("stop", "bincfid.socket", "bincfid.service", check=False)
-    print("bincfid stopped" + ("; running rewrites were ended" if args.abort else
-                               "; rewrites it had started go on and put their copies in the store"))
+    if args.abort:
+        print("bincfid stopped; running rewrites were ended")
+        return 0
+    from bincfi import store
+
+    locks = root / store.LOCK_DIR
+    running = sum(store.locked(p) for p in locks.iterdir()) if locks.is_dir() else 0
+    print("bincfid stopped" + (f"; {running} rewrite{'s' if running != 1 else ''} it started go on and put "
+                               "their copies in the store" if running else ""))
     return 0
 
 
