@@ -629,7 +629,9 @@ is rewritten. A store hit never connects.
 - **Minimum impact when the service stops, at any time.** The service only makes missing copies:
   1. a store hit never connects;
   2. a job runs in its own session with no death signal, holds the module's lock (`tmp/lock/<build-id>`) while it
-     works, enforces its own limits (`RLIMIT_AS` max(4 GiB, 4x the estimate), an alarm at max(10 min, 10x the expected
+     works (taken by the service before the fork and inherited, so no moment after the fork is without it: found in
+     ubuntu22.04's root, where a job that took it itself, after reporting its dependencies, left a gap), enforces its
+     own limits (`RLIMIT_AS` max(4 GiB, 4x the estimate), an alarm at max(10 min, 10x the expected
      time)) and publishes atomically, so a service killed mid-job loses nothing (`KillMode=process` in the unit);
   3. when the connection breaks, goes silent for 30 s, or the service answers `FAIL STOPPED`, the client looks in the
      store, waits while the module's lock is held, then reconnects once; only then is it denied;
