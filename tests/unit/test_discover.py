@@ -104,6 +104,23 @@ def test_auto_manifests():
     assert set(triggers) == {"perl", "python3", "binutils", "gconv"}
     assert deploy.auto_manifests(["libc.so.6", "libperl.so.5.38", "ls"]) == {"perl": "libperl.so.5.38", "gconv": "libc.so.6"}
     assert deploy.auto_manifests(["python3.12"]) == {"python3": "python3.12"}
+    # Debian's and Ubuntu's perl has libperl built in: perl by its own names (DEP-15)
+    for name in ("perl", "perl5.38.2", "perl5.38-x86_64-linux-gnu"):
+        assert deploy.auto_manifests([name]) == {"perl": name}
+    assert deploy.auto_manifests(["perlbug", "libperlio.so.1"]) == {}
+
+
+def test_perl_brings_its_xs_modules():
+    """Prewarm of the system perl predicts its XS modules, with or without libperl.so (DEP-15:
+    Ubuntu's perl has none, and a Perl script's XS modules were missed: shasum's Digest::SHA,
+    run-mailcap's Encode)."""
+    perl = shutil.which("perl")
+    if perl is None:
+        pytest.skip("needs perl")
+    got = {os.path.realpath(p) for _, p in deploy.prewarm_modules([Path(perl)], discover=True,
+                                                                   memory=discover.Memory()) if p is not None}
+    xs = [p for p in got if "/auto/" in p and p.endswith(".so")]
+    assert any(p.endswith("/Fcntl/Fcntl.so") for p in xs), sorted(got)
 
 
 def test_siblings_of_a_named_program(tmp_path):

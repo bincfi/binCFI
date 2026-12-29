@@ -2604,6 +2604,24 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   library's copy, runs with it).
 - **Commit:** (this change).
 
+### DEP-15 Perl's XS modules were missed where perl has libperl built in
+- **Where:** Debian and Ubuntu, whose `/usr/bin/perl` links libperl statically (no `libperl.so`
+  in its `DT_NEEDED`): every Perl script, and perl itself, prewarmed without `--manifest perl`.
+  Found by the independent evaluation (sqlite3 `.excel` runs `xdg-open`, then `run-mailcap`,
+  a Perl script: Encode, Fcntl, Storable, I18N::Langinfo, Cwd) and checked with `shasum`
+  (Digest::SHA).
+- **Symptom:** prewarm succeeds; in deny mode the script stops at its first `use` of an XS
+  module: "not instrumented: .../auto/Fcntl/Fcntl.so" (exit 127).
+- **Shape:** the perl manifest applied under discovery only when `libperl.so*` was among the
+  modules (`# applies to:`), which holds for Fedora's perl and for embedders (vim), not for
+  Debian's perl binary.
+- **Fix:** the manifest also applies to perl by its program names: `perl`, `perl5.*`
+  (`perl5.38.2`, `perl5.38-x86_64-linux-gnu`), as python3's applies to `python3*`.
+- **Measured** (2026-12-29, Ubuntu 24.04): prewarm of shasum and run-mailcap now adds 71 modules;
+  both run in deny mode with the original's output and status.
+- **Test:** `test_discover.py`: `test_auto_manifests`, `test_perl_brings_its_xs_modules`.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

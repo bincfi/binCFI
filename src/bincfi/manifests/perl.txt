@@ -1,5 +1,6 @@
 # perl's XS modules, loaded with dlopen by DynaLoader.
-# applies to: libperl.so*
+# applies to: libperl.so* perl perl5.*
+# (perl by name too: Debian's and Ubuntu's /usr/bin/perl has libperl built in, cases.md DEP-15)
 # Debian, Ubuntu
 /usr/lib/x86_64-linux-gnu/perl-base/auto/**/*.so
 /usr/lib/x86_64-linux-gnu/perl/5.*/auto/**/*.so

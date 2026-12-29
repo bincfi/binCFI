@@ -2,7 +2,7 @@
 
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_Last updated: 2026-12-29 (M6, `bincfid` and wait mode: branch `m6-bincfid`, PR open; v0.3.0 is the latest release; next M7; github.com/bincfi/binCFI, public)._
+_Last updated: 2026-12-29 (M6, `bincfid` and wait mode, merged: #37; perl's XS modules under discovery on Debian and Ubuntu, DEP-15; v0.3.0 is the latest release; next M7; github.com/bincfi/binCFI, public)._
 
 ## Done
 
@@ -254,6 +254,7 @@ _Last updated: 2026-12-29 (M6, `bincfid` and wait mode: branch `m6-bincfid`, PR 
   - **Found by testing:** a service killed right after forking a job left a moment without the module's lock, so a waiting process was denied while the job went on (ubuntu22.04's root); the service now takes the lock before the fork and the job inherits it (`test_lock_held_from_the_fork`, deterministic under strace). Without a runtime directory (WSL without a user systemd) the loader and the CLI had no socket in common: both now fall back to `<store>/tmp/bincfid.sock`. `scripts/cross_version.py` took M6's `meta/` and `tmp/` for another format and skipped the mixed stores (fixed). rt_init's report of a kernel-mapped original read an uninitialized field.
   - **PR review (2026-12-29), three findings, all valid, fixed with a test each that failed before:** a stop started every queued job with waiters at once, whatever `-j` and the memory (now the limits hold while stopping, no prefetch is queued, and a job still queued at the deadline is never started: `test_stop_keeps_the_limits`); `BINCFI_WAIT_TIMEOUT` did not bound connecting (a full backlog took the 30 s silence limit even with a 2 s timeout: 30.1 s measured) nor sending and the lock wait's sleeps (now each step gets what is left: `test_wait_timeout_bounds_every_step`); `daemon stop --abort` reported the rewrites ended after falling back to SIGTERM, which lets them go on (now STOP's answer names the jobs' pids and the command waits for them to exit; on the fallback it says so and exits 1 while a module's lock is held: `test_stop_abort_unanswered`).
   - **Results:** host default suite 1,567 passed, 43 skipped (opt-in suites, root-only uprobes, the installed loader of another binCFI, the opt-in systemd test); `tests/wait` 41 passed (the systemd restart, opt-in, passed with the user manager started for it); `tests/wait`, `tests/modcheck`, `tests/syscalls` in the 13 tier-1 roots (glibc 2.28–2.44, GCC 7.5–16): all pass, 84–86 per root (skips: sudo, setgid, systemd); `pytest --apps --wait tests/apps` from an empty store: 35 passed, bincfid made 177 modules, 0 failed, in 250 s, 23 requests joined a running job; cross_version: all 8 combinations as native; an `LD_PRELOAD` shim built on the spot is rewritten on demand (by hand).
+- 2026-12-29: **Perl's XS modules under discovery on Debian and Ubuntu** (cases.md DEP-15): the perl manifest also applies to perl by name, since `/usr/bin/perl` there has libperl built in; found by the evaluation (sqlite3 `.excel` → `run-mailcap`).
 
 ## In Progress
 
