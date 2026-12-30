@@ -82,7 +82,7 @@ def cmd_rewrite(args: argparse.Namespace) -> int:
         if interp is not None:
             print(f"  interpreter: {interp}")
     if interp is not None and not Path(interp).exists():
-        print(f"bincfi: note: {interp} is not installed yet: run `sudo bincfi install-loader`", file=sys.stderr)
+        print(f"bincfi: note: {interp} is not installed yet: run `{deploy.install_command(Path(interp))}`", file=sys.stderr)
     elif interp is not None and (note := deploy.loader_note(Path(interp))):
         print(f"bincfi: {note}", file=sys.stderr)
     if Path(args.elf).stat().st_mode & 0o6000:
@@ -182,7 +182,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"bincfi: {args.program}: {what}{exc.strerror}", file=sys.stderr)
         return 127 if exc.errno == errno.ENOENT else 126
     if not loader.exists():
-        print(f"bincfi: {loader} is not installed: run `sudo bincfi install-loader`, or pass --loader", file=sys.stderr)
+        print(f"bincfi: {loader} is not installed: run `{deploy.install_command(loader)}`, or pass --loader", file=sys.stderr)
         return 2
     os.execve(file, argv, env)
     return 127  # not reached
@@ -447,7 +447,7 @@ def cmd_install_loader(args: argparse.Namespace) -> int:
             hook = deploy.install_apt_hook(bincfi, args.apt_hook_file or deploy.APT_HOOK)
             print(f"apt hook: {hook} (after each dpkg run: {bincfi} install-loader)")
     except OSError as exc:
-        hint = " (needs root: sudo bincfi install-loader)" if type(exc) is PermissionError and exc.errno else ""
+        hint = " (needs root: sudo bincfi install-loader)" if isinstance(exc, PermissionError) and args.dest == LOADER else ""
         print(f"bincfi: {exc}{hint}", file=sys.stderr)
         return 2
     return 0
@@ -474,9 +474,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
     for e in entries:
         note = f"  ({e.note})" if e.note else ""
         print(f"{e.name:<{width}}  {e.status:<12}  {e.path or ''}{note}")
-    loader_ok = deploy.LOADER.exists()
-    print(f"loader {deploy.LOADER}: {'installed' if loader_ok else 'not installed'}; store {root}")
-    if loader_ok and (note := deploy.loader_note()):
+    loader_ok = args.loader.exists()
+    print(f"loader {args.loader}: {'installed' if loader_ok else 'not installed'}; store {root}")
+    if loader_ok and (note := deploy.loader_note(args.loader)):
         print(note)
     missing = [e for e in entries if e.status != "instrumented"]
     if missing:
@@ -571,7 +571,7 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
               " fail only if they load them")
     if left_out and not args.quiet:
         print(_children_note(left_out))
-    if note := deploy.loader_note():
+    if note := deploy.loader_note(args.loader):
         print(note)
     from bincfi.jit import optin
 
@@ -709,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_override)
 
     p = sub.add_parser("install-loader", help=f"rewrite the system loader into {LOADER} (needs root)")
-    p.add_argument("--dest", type=Path, default=LOADER)
+    p.add_argument("--dest", type=Path, default=LOADER, help="output path (a private path needs no root)")
     p.add_argument("--source", type=Path, default=SYSTEM_LOADER)
     # accepted and ignored: apt hooks written by earlier versions pass it, and the loader is
     # now always rewritten (a staleness check kept loaders whose runtime had changed)
@@ -724,6 +724,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("audit", help="list a program's modules and whether the store has them")
     p.add_argument("program", help="a program (path, or name in PATH) or #! script")
+    p.add_argument("--loader", type=Path, default=LOADER, help=f"the instrumented loader to check (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
     p.set_defaults(func=cmd_audit)
 

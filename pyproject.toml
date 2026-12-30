@@ -2,7 +2,7 @@
 name = "bincfi"
 version = "0.3.0"
 description = "Control-flow integrity for x86-64 ELF binaries by static binary rewriting (a clean implementation of BinCFI, USENIX Security 2013, written from the paper)"
-readme = "README.md"
+readme = "docs/installation.md"
 license = "BSD-2-Clause AND 0BSD"
 license-files = ["LICENSE", "src/bincfi/runtime/LICENSE"]
 authors = [{ name = "Mingwei Zhang" }]
@@ -26,7 +26,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/bincfi/binCFI"
 Repository = "https://github.com/bincfi/binCFI"
-Documentation = "https://github.com/bincfi/binCFI/blob/main/docs/usage.md"
+Documentation = "https://bincfi.dev/usage/"
 
 [project.scripts]
 bincfi = "bincfi.cli:main"
@@ -46,8 +46,11 @@ docs = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/bincfi", "/docs/installation.md", "/README.md", "/LICENSE"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bincfi"]

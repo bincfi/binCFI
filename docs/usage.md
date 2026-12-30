@@ -18,6 +18,9 @@ You don't need source code or debug information, and you don't need root except 
 
 ## 1. Requirements and installation
 
+For a Python package or a private loader without root, see [Installation](installation.md).
+This guide uses a source checkout and the shared loader.
+
 **Supported systems:** x86-64 Linux with glibc 2.28 or later. That covers RHEL 8, 9 and 10 and their rebuilds, Debian 11, 12 and 13, Ubuntu 20.04 to 26.04, Amazon Linux 2023, openSUSE Leap 15.6 and Fedora. Each of these, and every glibc from 2.28 to 2.44, is tested; see [compat.md](compat.md). Programs built against older glibc (manylinux2014 wheels, vendor binaries) are supported on these systems. binCFI needs:
 
 - GNU binutils (`as`), 2.30 or later;

@@ -45,6 +45,9 @@ others ([compatibility](compat.md)).
 
 ## Try it
 
+See [Installation](installation.md) for Python packages and a first run without root.
+To run from a checkout, follow the steps below.
+
 You need Python 3.12 with [uv](https://docs.astral.sh/uv/), gcc, and GNU binutils 2.30 or later.
 
 ```bash
