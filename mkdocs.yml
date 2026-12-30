@@ -29,6 +29,7 @@ theme:
 
 nav:
   - Home: index.md
+  - Installation: installation.md
   - User guide: usage.md
   - JIT engines: jit-status.md
   - Compatibility: compat.md

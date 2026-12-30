@@ -10,6 +10,7 @@ import ctypes
 import glob
 import os
 import re
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -345,19 +346,25 @@ def copy_refused(copy: Path) -> str:
     return abi.refusal(m.abi, m.format) or ""
 
 
+def install_command(loader: Path) -> str:
+    if loader == LOADER:
+        return "sudo bincfi install-loader"
+    return shlex.join(["bincfi", "install-loader", "--dest", str(loader)])
+
+
 def loader_note(loader: Path = LOADER) -> str:
     """A note when the installed loader was made by another binCFI (abi.py made_by): it may
     not serve the interfaces this binCFI's copies use."""
     from bincfi.rewrite.sites import RewrittenModule, SiteError
 
     if not loader.exists():
-        return f"note: the binCFI loader {loader} is not installed (sudo bincfi install-loader)"
+        return f"note: the binCFI loader {loader} is not installed ({install_command(loader)})"
     try:
         made = RewrittenModule.from_path(loader).made
     except (OSError, ValueError, SiteError, UnsupportedBinary):
         made = None
     if made != abi.made_by():
-        return f"note: the binCFI loader {loader} was made by {made or 'another binCFI'}, not this one: sudo bincfi install-loader"
+        return f"note: the binCFI loader {loader} was made by {made or 'another binCFI'}, not this one: {install_command(loader)}"
     return ""
 
 

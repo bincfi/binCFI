@@ -254,6 +254,17 @@ def test_store_and_audit_commands(built, tmp_path, capsys):
     assert "libc.so.6" in out and "missing" in out
 
 
+def test_private_loader_diagnostics(built, tmp_path, capsys):
+    loader = tmp_path / "private loader"
+    args = [str(built["prog"]), "--store", str(tmp_path / "store"), "--loader", str(loader)]
+    assert main(["prewarm", *args, "--dry-run", "--no-discover"]) == 0
+    out = capsys.readouterr().out
+    assert f"{loader} is not installed" in out
+    assert f"bincfi install-loader --dest '{loader}'" in out and "sudo" not in out
+    assert main(["audit", *args]) == 1
+    assert f"loader {loader}: not installed" in capsys.readouterr().out
+
+
 def test_sites_and_override_commands(built, tmp_path, capsys, cfi_runtime):
     from bincfi.rewrite.sites import RewrittenModule
 

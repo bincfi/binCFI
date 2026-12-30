@@ -267,6 +267,8 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
   - **PR review (2026-12-30), five findings, all valid, fixed:** flags read behind a resolved jump table (`call f; jmp *%rbx` to a case that starts with `jnz`) were missed, so the module lost them (exit 3 for 0); a word valid from two bases went to both tables, now only where there is evidence; ordinary pointer transfers (`call f; jmp *%rax`) read the callee for nothing; signed and unsigned 2-byte tables were one table; the benchmark's total left out the parts between the stages. Each of the first four has a test that failed before. Checking them found one more: the unused functions of librav1e (JT-22).
   - **Not covered:** AVX-512 paths (no such processor here), flags from one module to another.
 
+- 2026-12-30: Python packaging. The Python package workflow builds the wheel from the source archive and tests a clean install with a private loader and wait mode. `prewarm` and `audit --loader` check the selected loader. See RELEASING.md for Trusted Publishing setup. The first PyPI release still needs a new version after v0.3.0.
+
 ## In Progress
 
 - **M5e part 1** (branch `m5e-glibc-matrix` from main `c4705ac`, committed 2026-12-23, PR against main; plan: the plan file's M5e section, to become docs/compat.md): binCFI on every glibc from 2.28 (the floor) to 2.44 (current).

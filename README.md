@@ -59,6 +59,9 @@ Next: hardening and evaluation (M7). Progress and decisions: [PROGRESS.md](PROGR
 
 ## Requirements and quick start
 
+For a wheel, PyPI installation or a first run without root, see the [installation guide](docs/installation.md).
+The commands below use a source checkout.
+
 - x86-64 Linux with glibc 2.28 or later. Every glibc from 2.28 to 2.44 is tested, in 29
   distribution releases ([docs/compat.md](docs/compat.md)); developed on Ubuntu 24.04.
 - Python 3.12 with [uv](https://docs.astral.sh/uv/); gcc and GNU binutils 2.30 or later (`as`, `ld`).
@@ -94,6 +97,7 @@ GitHub Actions runs the lint, the test suite (corpus built, debug symbols and th
 loader installed) and the app suite on every push and pull request, and coreutils' and
 libstdc++'s own test suites under binCFI every week, with the default suite inside the tier-1
 distribution releases: [.github/workflows/](.github/workflows/).
+For the package checks and release procedure, see [RELEASING.md](RELEASING.md).
 
 binCFI was developed with the help of Claude (Anthropic); commits carry Co-Authored-By lines.
 
