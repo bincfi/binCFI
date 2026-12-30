@@ -14,7 +14,8 @@ forms, where Ind is the one unknown (the index) and CE1, CE2 are constants:
 Index values are then enumerated from 0. With a `cmp $n` / `ja` bound on the path, all n+1
 entries are read and every entry that is an instruction boundary is kept. Without one,
 reading stops at the first entry that is not an instruction boundary in code, or where
-another referenced address begins (the next table).
+another referenced address begins (the next table). One such entry does not end the table:
+the end of the jump's own function, which clang writes for a case that cannot happen (JT-25).
 """
 
 from __future__ import annotations
@@ -36,8 +37,10 @@ MASK = (1 << 64) - 1
 MAX_PATH = 50  # instructions per backward path (the paper's window)
 LONG_PATH = 150  # the same for a target that is a sum the first window could not take apart (JT-24)
 MAX_STEPS = 4000  # total backward steps per jump site
-CONST_SEARCH = 2000  # backward steps when looking up a register's constant value long-range
-MAX_ENTRIES = 4096
+# Both limits only keep a mistake from running on: LLVM has a table of 30,196 entries, and one whose base is
+# found only after more than 4,000 steps, in a function of 5,114 instructions (JT-26).
+CONST_SEARCH = 1 << 16  # backward steps when looking up a register's constant value long-range
+MAX_ENTRIES = 1 << 16
 MAX_BLOCKS = 256  # entries for the CE2 + s*Ind form
 # Instructions that do not write the flags, which may separate a bound check from its jcc.
 FLAG_NEUTRAL = frozenset({"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "nop", "endbr64"})
@@ -948,10 +951,12 @@ def referenced_addresses(image: ElfImage, dis: Disassembly, indexed_loads: bool 
 
 
 def enumerate_form(
-    image: ElfImage, dis: Disassembly, form: Form, refs: list[int], gap_range: tuple[int, int] | None = None
+    image: ElfImage, dis: Disassembly, form: Form, refs: list[int], gap_range: tuple[int, int] | None = None,
+    end: int | None = None,
 ) -> list[int]:
     """The form's targets. With `gap_range`, a target may also lie in a gap inside that
-    range, code not decoded yet (JT-14)."""
+    range, code not decoded yet (JT-14). `end`: where the jump's function ends. An entry with
+    that address is a case that cannot happen: no target, but no end of the table (JT-25)."""
 
     def ok(t: int) -> bool:
         return image.in_code(t) and (
@@ -988,7 +993,7 @@ def enumerate_form(
             break
         t = (form.base + v) & MASK
         if not ok(t):
-            if form.bound is None:
+            if form.bound is None and t != end:
                 break
             continue
         out.append(t)
@@ -1107,8 +1112,9 @@ def find_jump_tables(
         stops = sorted(refs | (loads & starts))
         for jmp, forms, whole, waiting in resolved:
             found = []
+            frame = walker._frame(jmp.addr)
             for form in forms:
-                targets = enumerate_form(image, dis, form, stops)
+                targets = enumerate_form(image, dis, form, stops, end=frame[1] if frame else None)
                 table = JumpTable(jmp.addr, form, targets, through_tables=later, read=targets) if targets else None
                 if table is not None:
                     found.append(table)

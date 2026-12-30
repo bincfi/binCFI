@@ -757,6 +757,46 @@ Open cases, and residue that was explained but not changed, are listed at the en
   taken from before a label).
 - **Commit:** as JT-23.
 
+### JT-25 Cases that cannot happen end a table (LLVM)
+- **Transfer:** jump-table dispatch, analysis/jumptables.py `enumerate_form`.
+- **Where:** libLLVM 17 0x37dcf86, LLVM 18 0x3ab80f6, LLVM 20 0x41f0d16 (issue #41): the same function in all
+  three, one table each. Found by a PostgreSQL 16 query that uses its JIT. None in 19 modules built by GCC, librsvg
+  or librav1e.
+- **Shape:** the table has 45 entries. For a case that cannot happen (`llvm_unreachable` in a release build) clang
+  makes an empty block; its label, and so its entry, is the address right after the function. No bound is found:
+  the check is `and $0x7f,%esi; lea -0x2e(%rsi),%rcx; cmp $0x52,%rcx; jae`.
+- **Symptom:** a table without a bound is read to the first entry that is no instruction: entry 11, an impossible
+  case. 6 of the 7 destinations were missing, and the jump to 0x37dcfad was a violation. 834 more tables of
+  LLVM 17 without a bound have such entries, and were complete only because the padding after the function decodes as
+  a `nop`. Here it is a 13-byte `nop` and three zero bytes, which do not decode up to the next function.
+  Not only PostgreSQL: LLVM 18's `llvm-mc` and `llc` stopped here on ordinary input.
+- **Fix:** without a bound, an entry that is exactly the end of the jump's own `.eh_frame` range is passed
+  over, and reading goes on. It is no target by this rule. All else ends the table as before.
+- **Why:** a 32-bit offset gives exactly that address by chance once in four billion times, so the word
+  belongs to the table. Whether a table is complete no longer depends on padding.
+- **Not done:** proving the bound from the mask and the shifted check gives the same targets here, and would help
+  only tables with such a check. Where the padding decodes, the function's end stays a target, as before.
+- **Test:** `test_targets::test_impossible_cases_do_not_end_a_table` and the three tests after it;
+  `test_rewrite_shapes::test_switch_with_impossible_cases`.
+- **Commit:** the commit "Jump tables: a case that cannot happen does not end the table (JT-25)".
+
+### JT-26 Tables longer, and functions larger, than the analysis' limits (LLVM)
+- **Transfer:** jump-table dispatch, analysis/jumptables.py `MAX_ENTRIES`, `CONST_SEARCH`.
+- **Where:** libLLVM 17, found by checking every indirect jump of the library after JT-25. Eight tables of 4,383
+  to 30,196 entries (switches over the numbers of LLVM's intrinsics: 0x2b5e75f, 0x2e88ee0, 0x2e891b4, 0x2e98126,
+  0x2ed9b7c, 0x345beea, 0x374f284, 0x3a580c6), and one table of 83 entries at 0x1729ccb.
+- **Shape:** the long tables are ordinary ones (`cmp $0x5be9,%r12d; ja`, 23,530 entries). At 0x1729ccb the base is in
+  %rbx, loaded once near the start of a function of 5,114 instructions; the dispatch is in a loop some 2,100 further on.
+- **Symptom:** reading stopped after 4,096 entries, and a check against a larger number was not taken for a
+  bound: 99 of 471 cases known at 0x2e98126. The search for %rbx, over all paths back, gave up after 2,000 steps and
+  needs more than 4,000: no table, none of its 58 cases known. A jump to any of the others was a violation.
+- **Fix:** both limits are 65,536.
+- **Why:** they are no rule about tables. A table ends at its bound, at the next object the code names, or at an
+  entry that is no code, and the search looks at each instruction of the function once.
+- **Test:** `test_targets::test_table_with_thousands_of_entries`,
+  `test_targets::test_table_base_loaded_thousands_of_instructions_before`.
+- **Commit:** as JT-25.
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
