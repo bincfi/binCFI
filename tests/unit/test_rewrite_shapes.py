@@ -837,3 +837,151 @@ f:  ret
     assert [s.vaddr for s in originals] == [s.vaddr for s in before.load_segments]
     assert not any(s.flags & C.PF_X for s in originals)
     assert [s.vaddr for s in after.load_segments if s.flags & C.PF_X] == [result.segment]
+
+
+# %r12: a combination of CF PF AF ZF SF OF. The transfer runs with these flags; the callee
+# (`see`) keeps what it sees at its entry in %r13 and leaves the flags alone; the caller compares
+# both that and what it has after the return.
+FLAGS_KEPT = r"""
+    .globl _start
+_start:
+    lea see(%rip), %rbx
+    lea slot(%rip), %rbp
+    mov %rbx, (%rbp)
+    xor %r12d, %r12d
+.Lnext:
+    push %r12
+    popfq
+    {0}
+    pushfq
+    pop %rax
+    and $0x8d5, %eax
+    cmp %r12, %rax
+    jne .Lbad_after
+    and $0x8d5, %r13d
+    cmp %r12, %r13
+    jne .Lbad_entry
+    or $~0x8d5, %r12        # the next combination of these bits
+    add $1, %r12
+    and $0x8d5, %r12
+    jnz .Lnext
+    SAY ok
+    EXIT 0
+.Lbad_after: EXIT 3
+.Lbad_entry: EXIT 4
+    .type see,@function
+see:
+    pushfq
+    mov (%rsp), %r13
+    lea 8(%rsp), %rsp
+    ret
+    .type hop,@function
+hop: jmp *%rbx
+    .type hopret,@function
+hopret:
+    .cfi_startproc
+    push %rbx
+    ret
+    .cfi_endproc
+    .data
+    .p2align 3
+slot: .quad 0
+    .text
+"""
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    "transfer",
+    [  # docs/cases.md RW-10
+        "call see",
+        "call *%rbx",
+        "call *(%rbp)",
+        "call hop",  # and a tail jump
+        "call hopret",  # and a ret that is a jump
+    ],
+    ids=["direct", "register", "memory", "tail", "push-ret"],
+)
+def test_calls_and_returns_keep_the_flags(assemble, tmp_path, kind, transfer):
+    r = check_same(assemble, tmp_path, FLAGS_KEPT.format(transfer), kind)
+    assert "calls and returns keep the flags" in r.summary()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_assembly_that_reads_flags_after_a_call(assemble, tmp_path, kind):
+    """dav1d compares, calls a table's case and branches after it; x264's helper answers in ZF."""
+    body = r"""
+    .globl _start
+_start:
+    lea first(%rip), %rbp
+    mov $3, %ecx
+1:  sub $1, %ecx
+    call *%rbp              # leaves the flags of the sub
+    jg 1b
+    test %ecx, %ecx
+    jnz 3f
+    mov $7, %edi
+    call is_seven
+    jne 3f
+    mov $8, %edi
+    call is_seven
+    je 3f
+    SAY ok
+    EXIT 0
+3:  EXIT 3
+    .type first,@function
+first: movd %ecx, %xmm0
+    ret
+is_seven: cmp $7, %edi
+    ret
+"""
+    check_same(assemble, tmp_path, body, kind)
+
+
+FLAGS_THROUGH_A_JUMP = r"""
+    .globl _start
+_start:
+    mov index(%rip), %eax
+    mov $7, %edi
+    {0}
+    ud2
+one: jnz wrong              # the first case reads the flags of `cmp %edi, %edi`
+    SAY ok
+    EXIT 0
+two: nop
+wrong: EXIT 3
+    .type compute,@function
+compute: cmp %edi, %edi
+    ret
+    .type dispatch,@function
+dispatch:
+    lea table(%rip), %rdx
+    movslq (%rdx,%rax,4), %rbx
+    lea (%rdx,%rbx), %rbx
+    jmp *%rbx
+    .section .rodata
+    .p2align 3
+table: {1}
+index: .long 0
+    .text
+"""
+RELATIVE = "    .long one-table, two-table"
+ABSOLUTE = "    .quad one, two"  # needs a relocation in a position-independent program
+
+
+@pytest.mark.parametrize(
+    "kind, dispatch, table",
+    [  # docs/cases.md RW-10
+        *((k, "lea table(%rip), %rdx\n    movslq (%rdx,%rax,4), %rbx\n    add %rdx, %rbx\n    call compute\n    jmp *%rbx", RELATIVE)
+          for k in KINDS),
+        *((k, "cmp %edi, %edi\n    call dispatch", RELATIVE) for k in KINDS),  # into a function, and on by its jump
+        ("exec", "mov table(,%rax,8), %rbx\n    call compute\n    jmp *%rbx", ABSOLUTE),
+        ("exec", "mov %eax, %ebx\n    call compute\n    jmp *table(,%rbx,8)", ABSOLUTE),
+    ],
+    ids=["return-exec", "return-pie", "entry-exec", "entry-pie", "return-absolute", "return-memory"],
+)
+def test_flags_that_reach_a_case_through_its_jump(assemble, tmp_path, kind, dispatch, table):
+    """A call or a return, then an indirect jump, then the reader: the jump keeps the flags, so the
+    call and the return must too."""
+    r = check_same(assemble, tmp_path, FLAGS_THROUGH_A_JUMP.replace("{0}", dispatch).replace("{1}", table), kind)
+    assert "calls and returns keep the flags" in r.summary()

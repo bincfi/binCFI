@@ -293,7 +293,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
    - **EH:** landing pads (`analysis/eh.py`).
    - **ES:** `.dynsym`.
    - **CK:** relocations, non-PIE data scans and immediates, RIP-relative `lea`s.
-   - **CC:** PIE jump tables with 32-bit relative entries and non-PIE tables with absolute entries, bounded by the `cmp/ja` check.
+   - **CC:** PIE jump tables with 32-bit relative entries and non-PIE tables with absolute entries, bounded by the `cmp/ja` check. Since M7 also the tables of hand-written assembly: entries of 1 and 2 bytes, labels that lie inside the table before them, cases that are called; and bases kept in caller-saved registers across direct calls (cases.md JT-21 to JT-24).
    - **PLT class:** for the ld.so resolver jumps.
 4. `bincfi analyze <elf>` outputs JSON, which tests compare against the ground truth.
 
@@ -306,7 +306,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
    - Branches to non-instructions become `ud2`. Unsupported instructions in unreachable code become `ud2`; in reachable code they are an error.
    - A `.bincfi.map` section lists the (original, translated) pair for every instruction.
 2. `runtime/lookup.s` (pasted into every module): range check → MTT probe → translated target, cross-module path, or violation. In M2 the cross-module path lets targets through; M3 replaces it with the GTT. Each site ends in `call __bincfi_<kind>` followed by `.long <site>` (the routine never returns there; the pushed address only locates the record; M5b changed this, the routines now return to their site):
-   - **ret / plt / icall:** these are function-boundary transfers, so the memory below `%rsp` is dead and flags need not be preserved. The routines save scratch registers just below `%rsp` and finish with `jmp *-8(%rsp)` once `%rsp` is restored.
+   - **ret / plt / icall:** these are function-boundary transfers, so the memory below `%rsp` is dead. A compiler's flags are dead there too; assembly may read them on the other side, and a module with such code keeps them in its calls and returns (`analysis/flags.py`; cases.md RW-10). The routines save scratch registers just below `%rsp` and finish with `jmp *-8(%rsp)` once `%rsp` is restored.
    - **ijmp:** this can be a jump table in a leaf function, with live red-zone data and flags. The site first moves below the red zone (`lea -128(%rsp),%rsp`), the routine saves the flags (`lahf`/`seto`), and it finishes with `ret $128`, which pops the target and restores `%rsp` in one instruction.
    - **Signal safety:** all live state stays within 128 bytes below `%rsp`, which the kernel skips when it builds a signal frame.
    - **Violation:** prints `binCFI: CFI violation: <kind> at <site> to <target>` and raises `SIGABRT`.
@@ -382,7 +382,7 @@ Before M5b no call binCFI executed had a matching return: direct calls pushed th
            lea  8(%rsp), %rsp
            jmp  *-8(%rsp)              # per site: its own branch-target-buffer entry
    ```
-   Stubs go after the next instruction that does not fall through (`jmp`, `ret`, `hlt`, `ud2`), never between a call and its continuation. No register is touched (TLS descriptor calls `call *(%rax)` rely on every register but %rax); flags are dead at a call. An operand in the red zone bytes the call overwrites (`call *-8(%rsp)`, which the original reads before pushing) is first copied below them, where the stub reads it (cases.md RW-7).
+   Stubs go after the next instruction that does not fall through (`jmp`, `ret`, `hlt`, `ud2`), never between a call and its continuation. No register is touched (TLS descriptor calls `call *(%rax)` rely on every register but %rax). Flags are dead at a call of compiled code; a module whose assembly passes values in them keeps them (cases.md RW-10). An operand in the red zone bytes the call overwrites (`call *-8(%rsp)`, which the original reads before pushing) is first copied below them, where the stub reads it (cases.md RW-7).
 2. **Returns:** `call __bincfi_ret; nopl site(%rax); ret [$n]`. The routine replaces R on the stack by its translation (the RET table, or the cross-module dispatcher), and the original `ret` pops it, as the return stack buffer predicted. `ret $n` stays as it is.
 3. **Indirect jumps:**
    - PLT jumps (always to another function's entry): `pushq OP; call __bincfi_plt; nopl site(%rax); lea 8(%rsp),%rsp; jmp *-8(%rsp)`; the checked value is the one jumped to.
@@ -494,6 +494,7 @@ Replaces M5c's ring. Returns are strict: every call pushes an entry, a return mu
            subq $(.Lr_S-R), (%rsp)        # the stack shows R; the push reads R'-R from this imm32
            jmp  f'                        # or the icall check
    ```
+   In a module that must keep the flags across calls (cases.md RW-10) a `nopl` of the same length stands in for the `subq`, with R-R' as its displacement, and the push sets the return address itself.
    SSP moves first, so a signal during the push writes its own entries below. The link-page mode byte and its test are gone: every module runs under binCFI's runtime (format 6).
 3. **Return** (`__bincfi_ret`): if [SSP] = R (at 8(%rsp)), write [SSP+TWIN] into the slot, SSP += 8, and the original `ret` pops R'; otherwise a violation, "ret (return address changed; shadow stack)". Two variants, chosen by `analysis/anchors.py`:
    - `__bincfi_ret_ctx`, glibc's context returns (P5: setcontext's and swapcontext's `push %rcx; … ret`, both the CET and the non-CET path): make the pending switch, then a matched return if the top entry is the pushed RIP (a context swapcontext saved), else a jump checked by the forward policy (a context getcontext saved, whose entry its return popped: glibc's `jmp *%r10`);

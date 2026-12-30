@@ -134,6 +134,9 @@ CLONE_FAMILY = frozenset({56, 58, 435})  # clone, vfork, clone3: inline at their
 # A call stub pushes on the shadow stack by calling the shared __bincfi_ss_push (an inline
 # push was dropped for its code size: docs/design.md, M5c performance).
 SUBQ_RSP_IMM32 = "\t.byte 0x48, 0x81, 0x2c, 0x24"  # subq $imm32, (%rsp): the push routine reads the imm32
+# In a module that keeps the flags (docs/cases.md RW-10): nopl disp32(%rax,%rax), and the push
+# routine reads the disp32 and sets the return address itself.
+NOPL_DISP32 = "\t.byte 0x0f, 0x1f, 0x84, 0x00"
 # The stub writes no lower than F-40 before its body reads an indirect call's operand (F =
 # %rsp at the call): R' at F-8, then __bincfi_ss_push's return address and three spills. A
 # red-zone operand above F-48 is parked at F-48 first (docs/cases.md RW-7).
@@ -347,11 +350,16 @@ class Emitter:
         """A paired call: `call` the site's stub, which pushes on the shadow stack, sets the
         original return address and then runs `body` (the transfer to the callee).
         The call pushes R', the label right after it, which is the translation of R when the
-        next instruction is at R. The flags are dead at a call."""
+        next instruction is at R. The flags are dead at a call, except in the assembly of
+        docs/cases.md RW-10: there nothing in the stub writes them."""
         a = insn.addr
         self.out.append(f"\tcall .Lk_{a:x}\n.Lr_{a:x}:")
-        delta = f"(.Lr_{a:x}-{_o(insn.end)})"  # R' - R: both fixed offsets from the load base
-        stub = [f".Lk_{a:x}:", "\tcall __bincfi_ss_push", SUBQ_RSP_IMM32, f"\t.long {delta}"]
+        # R' - R (or R - R'): both fixed offsets from the load base
+        if self.a.flags_read is None:
+            shown = [SUBQ_RSP_IMM32, f"\t.long (.Lr_{a:x}-{_o(insn.end)})"]
+        else:
+            shown = [NOPL_DISP32, f"\t.long ({_o(insn.end)}-.Lr_{a:x})"]
+        stub = [f".Lk_{a:x}:", "\tcall __bincfi_ss_push", *shown]
         self.stubs += [*stub, *body]
 
     def _site(self, insn: Insn) -> list[str]:
@@ -796,6 +804,8 @@ class Emitter:
             f"\t.set __bincfi_link_rtld_base, __bincfi_base+{self.layout.data + 72:#x}",
             f"\t.set __bincfi_link_ss, __bincfi_base+{self.layout.data + 80:#x}",
             f"\t.set __bincfi_link_jijmp, __bincfi_base+{self.layout.data + 88:#x}",
+            # calls and returns keep the flags: something reads them on the other side (RW-10)
+            f"\t.set __bincfi_keep_flags, {int(self.a.flags_read is not None)}",
             f"\t.set __bincfi_ret_shift, {ret_table.shift}",
             f"\t.set __bincfi_ret_mask, {ret_table.mask}",
             f"\t.set __bincfi_call_shift, {call_table.shift}",

@@ -98,6 +98,15 @@ class Targets:
             else:
                 self.misaligned[a] = self.misaligned.get(a, TargetClass(0)) | cls
 
+    def replace(self, dis: Disassembly, addrs: Iterable[int], cls: TargetClass) -> None:
+        """`cls` is these addresses and no others."""
+        keep = set(addrs)
+        for a in self.of_class(cls) - keep:
+            self.classes[a] &= ~cls
+            if not self.classes[a]:
+                del self.classes[a]
+        self.add(dis, keep, cls)
+
     def of_class(self, cls: TargetClass) -> set[int]:
         return {a for a, c in self.classes.items() if c & cls}
 
