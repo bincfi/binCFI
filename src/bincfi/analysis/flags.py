@@ -11,13 +11,16 @@ No call, return or callee has to be named, only the reader. Whatever sent the fl
 an instruction that reads them from one of two places without being set again in between: the
 instruction after a call, or a function's entry. So one walk forward from each of those decides
 for the whole module. It ends where the flags are set, and at the next call or return, whose
-other side starts a walk of its own. What the walk does not know, it takes for no write: a module
-too many keeps the flags, never one too few.
+other side starts a walk of its own. It goes on through jumps, indirect ones too (`call compare; jmp
+*%rbx` to a case that starts with `jne`): rewritten jumps keep the flags themselves, but not
+flags that the call or return before them lost. What the walk does not know, it takes for no
+write: a module too many keeps the flags, never one too few.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Set
+from collections.abc import Iterable, Mapping, Set
+from types import MappingProxyType
 
 from bincfi.analysis.noreturn import callee_key
 from bincfi.analysis.registers import GPR
@@ -83,17 +86,21 @@ def _written(insn: Insn) -> int:
 
 
 def flags_read_across(
-    dis: Disassembly, reachable: Set[int], entries: Iterable[int], noreturn: Set[int] = frozenset()
+    dis: Disassembly, reachable: Set[int], entries: Iterable[int], noreturn: Set[int] = frozenset(),
+    jumps: Mapping[int, Iterable[int]] = MappingProxyType({}), anywhere: Iterable[int] = (),
 ) -> tuple[int, int] | None:
     """(where the flags come in, the instruction that reads them) for the first place where the
     module reads flags from before a function's entry (`entries`) or a call's return; None if
-    there is none. `noreturn`: callees nothing follows (noreturn.noreturn_callees)."""
+    there is none. `noreturn`: callees nothing follows (noreturn.noreturn_callees).
+    `jumps`: where indirect jumps go, besides `entries` and returns; one that is not listed may go
+    to any of `anywhere`."""
     at = dis.at
     after_calls = (
         i.end for i in dis.insns
         if i.flow is Flow.CALL and i.addr in reachable and callee_key(i) not in noreturn
     )
     done: dict[int, int] = {}  # walked from here with these flags
+    spread = 0  # `anywhere` was walked with these flags
     for start in (*sorted(entries), *after_calls):
         work = [(start, _ALL)]
         while work:
@@ -108,7 +115,13 @@ def flags_read_across(
                     return start, addr
                 written = _WRITTEN_BITS.get(m)
                 live &= ~(_written(insn) if written is None else written)
-                if not live or flow in _ENDS or (flow is Flow.JMP and insn.indirect):
+                if not live or flow in _ENDS:
+                    break
+                if flow is Flow.JMP and insn.indirect:
+                    goes = jumps.get(addr)
+                    if goes is None:
+                        goes, spread = (anywhere if live & ~spread else ()), spread | live
+                    work += [(t, live) for t in goes]
                     break
                 if flow is Flow.JMP:
                     addr = insn.target

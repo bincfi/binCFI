@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import bisect
 import math
-from collections.abc import Set
+from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass, field, replace
 
 from bincfi.analysis import adjacent
@@ -46,6 +46,7 @@ BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form r
 CALL_SEARCH = 32  # instructions between the sum that makes a call's target and the call (JT-23)
 SPILL_SEARCH = 16  # instructions to walk back from a reload to its store (JT-20)
 
+PADDING = frozenset({"nop", "int3"})  # before an aligned label
 EPILOGUE = frozenset({"pop", "add", "lea", "leave", "endbr64"})  # between a callee-saved restore and its return
 
 # -- symbolic linear expressions ---------------------------------------------------------
@@ -349,6 +350,7 @@ class Walker:
     function_constants: dict[tuple, int | None] = field(default_factory=dict, init=False)
     escapes: dict[tuple[int, int] | None, bool] = field(default_factory=dict, init=False)
     calls: CalleeEffects | None = None  # what direct calls leave alone (JT-21)
+    sums: dict[tuple[int, str], bool] = field(default_factory=dict, init=False)  # _made_by_a_sum
     # The last resolve() followed every path to a form, and each had a bound: what it found is
     # all the jump can do.
     whole: bool = field(default=False, init=False)
@@ -384,18 +386,69 @@ class Walker:
                 return prev.mnemonic == "lea" and prev.rip_ref in slots
         return False
 
-    def _writes(self, insn: Insn, wanted: Set[str]) -> Set[str]:
-        """The registers `insn` may write besides its first operand, as far as `wanted` needs to
-        know: the walk gives the registers its state depends on, and only for those is a direct
-        call's callee looked into (JT-21)."""
+    def _writes(self, insn: Insn, wanted: Callable[[str], bool]) -> Set[str]:
+        """The registers `insn` may write besides its first operand. A direct call's callee is
+        looked into for the registers that are `wanted` (JT-21): those that the target depends on,
+        when it is a computed pointer. An ordinary one (`call f; jmp *%rax`) asks nothing."""
         if insn.addr in self.tlsdesc:
             return {"rax"}
         writes = implicit_writes(insn)
         if insn.flow is Flow.CALL and insn.target is not None:
-            for r in writes & wanted:
+            for r in [r for r in writes if wanted(r)]:
                 if self.calls.preserved_by_callee(insn.target, r) is Effect.PRESERVED:
                     writes.discard(r)
         return writes
+
+    def _computed(self, expr: Lin) -> bool:
+        """`expr` is made by address arithmetic: a sum of registers, a scaled one, a base in the
+        code, an entry read through an index or added to something. A register alone, or what a
+        pointer points to, is an ordinary pointer as far as `expr` shows."""
+        if expr.mem is not None:
+            if expr.terms or expr.const or expr.mem.size != 8:
+                return True
+            terms = expr.mem.addr.terms
+        else:
+            terms = expr.terms
+            if terms and self.image.in_code(expr.const):
+                return True
+        return len(terms) > 1 or any(k != 1 for _, k in terms)
+
+    def _made_by_a_sum(self, pos: int, reg: str) -> bool:
+        """`reg` holds a computed pointer at the call `pos`, on some path back to it. The walk
+        meets a call before it has seen how the target was made (dav1d: `add %r9,%r8; ...; call
+        helper; jmp *%r8`), so it looks for that first. Calls on the way are passed over: what they
+        do is the question that follows. Bounded as a path of the walk is."""
+        key = (pos, reg)
+        if key not in self.sums:
+            self.sums[key] = self._search_sum(pos, reg)
+        return self.sums[key]
+
+    def _search_sum(self, pos: int, reg: str) -> bool:
+        work, seen, steps = [(pos, reg)], set(), 0
+        while work and steps < MAX_PATH:
+            here, r = work.pop()
+            for p in self._predecessors(here):
+                if (p, r) in seen:
+                    continue
+                seen.add((p, r))
+                steps += 1
+                insn, source = self.dis.insns[p], r
+                if insn.flow is Flow.CALL:
+                    if insn.target is None and r in self._writes(insn, lambda r: False):
+                        continue
+                elif _dest(insn) == r:
+                    value = _dest_value(insn, r)
+                    if value is None:
+                        continue
+                    if self._computed(value):
+                        return True
+                    if value.mem is not None or value.const or len(value.terms) != 1:
+                        continue  # loaded, or a constant
+                    ((source, _),) = value.terms  # a copy
+                elif r in implicit_writes(insn):
+                    continue
+                work.append((p, source))
+        return False
 
     def add_table_edges(self, site: int, targets: list[int]) -> None:
         """A resolved table's jump is a predecessor of each of its targets: a case block
@@ -425,13 +478,30 @@ class Walker:
         if here.addr in self.entries:
             return []
         out = list(self.preds.get(here.addr, ()))
-        if pos > 0:
-            prev = insns[pos - 1]
-            if prev.end == here.addr and prev.flow not in (Flow.JMP, Flow.RET, Flow.HALT) and not (
-                prev.flow is Flow.CALL and self.noreturn and callee_key(prev) in self.noreturn
-            ):
-                out.append(pos - 1)
+        if pos > 0 and self.falls_through(pos - 1):
+            out.append(pos - 1)
         return out
+
+    def ways_in(self, site: int) -> set[int]:
+        """Where the code that leads to `site` begins: the instructions before it on any path that
+        nothing known goes to."""
+        work = [self.dis.index_of(site)]
+        seen, out = set(work), set()
+        while work:
+            pos = work.pop()
+            before = self._predecessors(pos)
+            if not before:
+                out.add(self.dis.insns[pos].addr)
+            work += (new := set(before) - seen)
+            seen |= new
+        return out
+
+    def falls_through(self, pos: int) -> bool:
+        """Instruction `pos` may be followed by the one after it in `dis.insns`."""
+        insn, nxt = self.dis.insns[pos], self.dis.insns[pos + 1]
+        return insn.end == nxt.addr and insn.flow not in (Flow.JMP, Flow.RET, Flow.HALT) and not (
+            insn.flow is Flow.CALL and self.noreturn and callee_key(insn) in self.noreturn
+        )
 
     def _form(self, st: _State, at_end: bool) -> Form | None:
         e = st.expr
@@ -524,7 +594,13 @@ class Walker:
         expr, unknowns, aliases, sext = st.expr, st.unknowns, st.aliases, st.sext
         bound, candidates = st.bound, st.candidates
         live = expr.all_vars()
-        for r in self._writes(insn, live | aliases | sext | {c[0] for c in candidates}):
+
+        def wanted(r: str) -> bool:
+            if self._computed(st.expr):
+                return r in live or r in st.aliases or r in st.sext or any(r == c for c, _ in st.candidates)
+            return r in live and self._made_by_a_sum(self.dis.index_of(insn.addr), r)
+
+        for r in self._writes(insn, wanted):
             aliases -= {r}
             sext -= {r}
             candidates = frozenset(c for c in candidates if c[0] != r)
@@ -559,7 +635,7 @@ class Walker:
             for name in slots:
                 base = _slot_base(name)
                 # a write that may reach it, or a change of its base, ends it
-                if _dest(insn) == base or base in self._writes(insn, {base}) or insn.mnemonic in ("push", "pop", "leave", "enter") or _may_write_slot(insn, name, self._frame_escapes(insn.addr)):
+                if _dest(insn) == base or base in implicit_writes(insn) or insn.mnemonic in ("push", "pop", "leave", "enter") or _may_write_slot(insn, name, self._frame_escapes(insn.addr)):
                     tok = f"?{name}@{insn.addr:x}"
                     expr = expr.subst(name, Lin.var(tok))
                     if expr is None:
@@ -637,12 +713,13 @@ class Walker:
                 return None
         return _State(st.pos, expr, st.depth + 1, unknowns, aliases, bound, st.pending, st.search_left, sext, candidates, slot_until, spilled)
 
-    def _const_reg(self, pos: int, reg: str) -> int | None:
+    def _const_reg(self, pos: int, reg: str, computed: bool) -> int | None:
         """The constant that `reg` holds just before instruction `pos`, looked up far back
         (a table base loaded once before a loop, e.g. getopt dispatch in main). Every
         definition found on any backward path must be the same RIP-relative `lea` or
         immediate `mov`; any other definition, or a call that may write `reg`, gives None. Paths
-        that reach the function entry without a definition are ignored."""
+        that reach the function entry without a definition are ignored. `computed`: `reg` is part
+        of a computed pointer, so what a direct call does to it is worth asking."""
         values: set[int] = set()
         seen: set[int] = set()
         work = [pos]
@@ -655,7 +732,7 @@ class Walker:
                 seen.add(p)
                 steps += 1
                 insn = self.dis.insns[p]
-                if reg in self._writes(insn, {reg}):
+                if reg in self._writes(insn, lambda r: computed and r == reg):
                     return None
                 if _dest(insn) == reg:
                     if insn.mnemonic == "lea" and insn.rip_ref is not None:
@@ -723,7 +800,7 @@ class Walker:
         for f in parts:
             insns = self.dis.between(*f)
             for k, insn in enumerate(insns):
-                if reg in self._writes(insn, {reg}):
+                if reg in implicit_writes(insn):
                     return None
                 if _dest(insn) != reg:
                     continue
@@ -752,7 +829,7 @@ class Walker:
         long-range constant values where those exist."""
         expr = st.expr
         for v in sorted(expr.all_vars() - st.unknowns):
-            c = self._const_reg(st.pos, v)
+            c = self._const_reg(st.pos, v, self._computed(expr))
             if c is not None:
                 new = expr.subst(v, Lin(c))
                 if new is not None:
@@ -848,6 +925,8 @@ class JumpTable:
     # Found only with other tables' jumps as edges (JT-11): its targets are CC, but the
     # site keeps its label, as the walk may have crossed calls that do not return.
     through_tables: bool = False
+    # What enumeration alone gave, where a neighbour may add and take targets (JT-22)
+    read: list[int] = field(default_factory=list)
 
 
 def referenced_addresses(image: ElfImage, dis: Disassembly, indexed_loads: bool = True) -> list[int]:
@@ -916,11 +995,35 @@ def enumerate_form(
     return out
 
 
-def _entry(image: ElfImage, dis: Disassembly, base: int, word: int, size: int) -> int | None:
-    """The instruction that the entry of `size` bytes at `word`, relative to `base`, leads to."""
-    v = _read(image, word, size, signed=size == 4)
-    t = (base + v) & MASK if v is not None else None
-    return t if t is not None and image.in_code(t) and dis.is_boundary(t) else None
+class _Code:
+    """What adjacent.recover asks about the code (adjacent.Code)."""
+
+    def __init__(self, walker: Walker, unused: Iterable[int] = ()) -> None:
+        """`unused`: dispatches in functions that nothing refers to, so that nothing but their
+        own code says where these begin."""
+        self.walker, self.image, self.dis = walker, walker.image, walker.dis
+        ways_in = (walker.ways_in(site) for site in unused)
+        self.starts = sorted(walker.entries.union((lo for lo, _ in walker.frames), *ways_in))
+
+    def target(self, base: int, word: int, size: int, signed: bool) -> int | None:
+        v = _read(self.image, word, size, signed)
+        t = (base + v) & MASK if v is not None else None
+        return t if t is not None and self.image.in_code(t) and self.dis.is_boundary(t) else None
+
+    def begins_block(self, addr: int) -> bool:
+        w, k = self.walker, self.dis.index_of(addr)
+        while True:
+            here = self.dis.insns[k].addr
+            if here in w.entries or set(w.preds.get(here, ())) - w.table_edges.get(here, set()):
+                return True
+            if k == 0 or not w.falls_through(k - 1):
+                return True
+            if self.dis.insns[k - 1].mnemonic not in PADDING:
+                return False
+            k -= 1
+
+    def function(self, addr: int) -> int:
+        return bisect.bisect_right(self.starts, addr)
 
 
 def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
@@ -959,12 +1062,14 @@ def computed_calls(dis: Disassembly) -> list[Insn]:
 def find_jump_tables(
     image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
     noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (), calls: CalleeEffects | None = None,
-    relative: dict[tuple[int, Form], JumpTable | None] | None = None,
+    relative: dict[tuple[int, Form], JumpTable | None] | None = None, unreached: Iterable[Insn] = (),
 ) -> list[JumpTable]:
     """The tables of `sites` (jumps, and calls: `computed_calls`), and of earlier sites that a new
     table completes. `relative`: every relative table without a bound seen so far (site and form ->
     its table, None while it has no target), kept by the caller from call to call: tables in it may
-    gain targets (JT-22)."""
+    gain targets (JT-22). `unreached`: dispatches in code that nothing refers to, such as the
+    functions of an assembly library that a program links and does not use. They get no table, but
+    where theirs begin says where their neighbours' end."""
     relative = {} if relative is None else relative
     walker = Walker(image, dis, entries, noreturn, tuple(frames), calls=calls)
     # Where an unbounded table ends: the next address code names, but an indexed load's only
@@ -978,6 +1083,15 @@ def find_jump_tables(
     sections = [(s.addr, s.end) for s in image.sections if s.allocated and s.size]
     out: list[JumpTable] = []
     pending = list(sites)
+
+    def forms_of(jmp: Insn) -> list[Form]:
+        forms = walker.resolve(jmp)
+        if walker.cut and all(f.table is None for f in forms):
+            forms = walker.resolve(jmp, LONG_PATH)  # JT-24
+        return [f for f in forms if f.table is None or not sections or any(lo <= f.table < hi for lo, hi in sections)]
+
+    code: _Code | None = None
+    unused: list[tuple[int, Form]] = []  # the relative tables of `unreached`
     # Sites with no table get another pass with the tables found so far as edges (JT-11).
     # Only those, and only their targets count: a walk through more paths also crosses
     # calls that do not return (taken as falling through), so what it finds may be partial.
@@ -987,10 +1101,7 @@ def find_jump_tables(
         left, new = [], []
         resolved = []
         for jmp in pending:
-            forms = walker.resolve(jmp)
-            if walker.cut and all(f.table is None for f in forms):
-                forms = walker.resolve(jmp, LONG_PATH)  # JT-24
-            forms = [f for f in forms if not (sections and f.table is not None and not any(lo <= f.table < hi for lo, hi in sections))]
+            forms = forms_of(jmp)
             resolved.append((jmp, forms, walker.whole and not later, walker.calls.waiting))
             starts |= {f.table for f in forms if f.table is not None}
         stops = sorted(refs | (loads & starts))
@@ -998,7 +1109,7 @@ def find_jump_tables(
             found = []
             for form in forms:
                 targets = enumerate_form(image, dis, form, stops)
-                table = JumpTable(jmp.addr, form, targets, through_tables=later) if targets else None
+                table = JumpTable(jmp.addr, form, targets, through_tables=later, read=targets) if targets else None
                 if table is not None:
                     found.append(table)
                 if adjacent.table_of(form) is not None:
@@ -1010,16 +1121,24 @@ def find_jump_tables(
                     walker.calls.blocked.add(jmp.addr)
             elif whole and all(len(t.targets) == t.form.bound for t in found) and len(found) == len(forms):
                 walker.calls.establish(jmp.addr, (t for table in found for t in table.targets))
-        # Tables whose label lies inside the one before them (JT-22): both get their missing words.
-        shared = adjacent.recover((form for _, form in relative), stops, lambda base, word, size: _entry(image, dis, base, word, size))
+        # Tables whose label lies inside the one before them (JT-22): both get their missing words,
+        # and lose those that enumeration read from the other.
+        if relative and code is None:
+            unused = [(jmp.addr, f) for jmp in unreached for f in forms_of(jmp) if adjacent.table_of(f) is not None]
+            code = _Code(walker, {site for site, _ in unused})
+        shared = adjacent.recover([*relative, *unused], stops, code) if relative else {}
         grown = []
         for (site, form), table in relative.items():
-            more = shared.get(adjacent.table_of(form), [])
-            if table is None and more:
-                relative[site, form] = table = JumpTable(site, form, more, through_tables=later)
+            found = shared.get(adjacent.table_of(form))
+            if found is None or not found.targets:
+                continue
+            if table is None:
+                relative[site, form] = table = JumpTable(site, form, found.targets, through_tables=later)
                 new.append(table)
-            elif more := sorted(set(more) - set(table.targets if table else ())):
-                table.targets += more
+                continue
+            had = set(table.targets)
+            table.targets = sorted((set(table.read) - found.foreign) | set(found.targets))
+            if more := sorted(set(table.targets) - had):
                 grown.append((site, more))
         if not new and not grown:
             break

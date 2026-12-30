@@ -189,6 +189,44 @@ helper:
     assert resolved(ElfImage.from_path(assemble(dispatch(helper + INNER + second))))
 
 
+FAR = "    paddw %xmm0, %xmm1\n" * 60  # past the walk's window
+
+
+@pytest.mark.parametrize(
+    "code",
+    [  # ordinary pointers: returned by the callee, loaded, kept across the call, from an object it returned
+        "    call helper\n    jmp *%rax",
+        "    call helper\n" + FAR + "    jmp *%rax",
+        "    call helper\n    mov 8(%rax), %rax\n    jmp *%rax",
+        "    call helper\n    jmp *0x18(%rax)",
+        "    mov 8(%rdi), %r8\n    call helper\n    jmp *%r8",
+        "    mov %rsi, %r8\n    call helper\n" + FAR + "    jmp *%r8",
+        "    lea 8(%rdi), %r8\n    call helper\n    jmp *%r8",
+    ],
+)
+def test_ordinary_pointers_ask_nothing(assemble, code):
+    """No callee is read before something shows that the target is computed."""
+    src = "    .text\n" + labels("helper") + FUNC.format("f") + code + "\n" + END + func("helper", "    mov (%rdi), %rax")
+    a = analyze(ElfImage.from_path(assemble(src)))
+    assert (a.counts.queries, a.counts.callees) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "    movslq (%r9,%rax,4), %r8\n    add %r9, %r8\n    call helper\n    jmp .Lgo\n.Lgo:",  # dav1d: made before the call
+        "    movslq (%r9,%rax,4), %rcx\n    add %r9, %rcx\n    mov %rcx, %r8\n    call helper\n    call helper",
+        "    call helper\n    movslq (%r9,%rax,4), %r8\n    add %r9, %r8",
+    ],
+)
+def test_a_target_computed_before_the_call(assemble, target):
+    src = (
+        "    .text\n" + NAMES + FUNC.format("f_switch") + "    movzwl (%rdi), %eax\n    lea .Ltab(%rip), %r9\n    cmp $3, %eax\n    ja .Ldef\n"
+        + target + "\nsite: notrack jmp *%r8\n.Ldef: ret\n" + CASES + END + REL_TABLE.format(".Ltab") + func("helper", "    xor %esi, %esi")
+    )
+    assert resolved(ElfImage.from_path(assemble(src)))
+
+
 def test_budget_of_one_dispatch(assemble, monkeypatch):
     """A dispatch whose walk crosses many calls stops reading callees at its own budget, and
     the answers it did not get are not kept."""

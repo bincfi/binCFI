@@ -14,6 +14,7 @@ from bincfi.analysis.jumptables import JumpTable, computed_calls, find_jump_tabl
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.noreturn import noreturn_callees
 from bincfi.analysis.targets import (
+    CALL_CLASS,
     BranchKind,
     JumpEvidence,
     Targets,
@@ -104,6 +105,9 @@ def analyze(
     tables: list[JumpTable] = []
     relative: dict = {}  # relative tables without a bound: a later pass may complete them (JT-22)
     done: set[int] = set()
+    # Dispatches that no pass has reached yet. One that a later pass does not reach any more stays
+    # out, so that what the passes know only grows, and they end.
+    unreached = list(table_sites)
     reachable: set[int] = set()
     code_ptrs: set[int] = set()
     entries: frozenset[int] = frozenset()
@@ -131,11 +135,13 @@ def analyze(
         todo = [i for i in table_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
         entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
-        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls, relative)
+        unreached = [i for i in unreached if i.addr not in reachable]
+        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls, relative, unreached)
         tables += new_tables
         done -= calls.blocked - {jt.site for jt in new_tables}  # a callee's table may still be found (JT-21)
         calls.blocked.clear()
-        targets.add(dis, (t for jt in (*new_tables, *filter(None, relative.values())) for t in jt.targets), TargetClass.CC)
+        # All tables again: a new one may add targets to its neighbours and take some (JT-22).
+        targets.replace(dis, (t for jt in tables for t in jt.targets), TargetClass.CC)
 
     tell(0.96)
     if not extra_anchors:
@@ -148,13 +154,21 @@ def analyze(
     call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
     targets.add(dis, (i.end for i in call_sites), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)
+    evidence = label_jumps(dis, eh, branches, tables)
     # Where a call may enter code, for the flags that come with it. A word of data that looks like
     # an address inside a function is no such place (gdb: bytes of a string), nor is a case of a
-    # switch (python3.12: one in a function's cold part): jumps keep the flags anyway.
+    # switch (python3.12: one in a function's cold part), unless flags reach it through its jump.
     called = {t for jt in tables if dis.at(jt.site).flow is Flow.CALL for t in jt.targets}
     labels = (fde_code - {start for start, _ in frames}) | {t for jt in tables for t in jt.targets}
-    flags_read = flags_read_across(dis, reachable, (entries - ((scanned - code_ptrs) & labels)) | called, noreturn)
-    evidence = label_jumps(dis, eh, branches, tables)
+    # A switch goes to its cases, a tail call to functions (`entries`), the PLT to another module,
+    # and a jump that is none of these for certain to any code pointer.
+    jumps: dict[int, list[int]] = {site: [] for site, kind in branches.items() if kind is not BranchKind.IJ}
+    for jt in tables:
+        if jt.site in jumps:
+            jumps[jt.site] += jt.targets
+    flags_read = flags_read_across(
+        dis, reachable, (entries - ((scanned - code_ptrs) & labels)) | called, noreturn, jumps, targets.of_class(CALL_CLASS)
+    )
     return Analysis(
         image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts, flags_read
     )

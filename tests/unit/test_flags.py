@@ -24,6 +24,15 @@ def verdict(img: ElfImage) -> bool:
 
 
 HELPER = function("helper", "    cmp $7, %edi")
+SWITCH = function("f", """    cmp $3, %edi
+    ja .Lout
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rbx
+    add %rdx, %rbx
+{0}
+    jmp *%rbx
+.Lout:""")
+READING_CASE = labels("case0", "case1", "case2", "case3") + CASES.replace("case0: ", "case0:\nreads: setc %cl\n    ") + REL_TABLE.format(".Ltab")
 
 
 @pytest.mark.parametrize(
@@ -41,6 +50,12 @@ HELPER = function("helper", "    cmp $7, %edi")
         function("f", "    call helper\n    shl $32, %eax\nreads: cmovz %eax, %ecx"),  # a count of 0
         function("f", "    call helper\n    bt $1, %eax\nreads: jz 1f\n1:"),
         function("f", "    call helper\n    repz cmpsb\nreads: jz 1f\n1:"),  # %rcx may be 0
+        # a case, after a return and its switch's jump
+        SWITCH.format("    call helper") + READING_CASE,
+        # the same cases, by a jump whose table the walk does not find (docs/cases.md JT-10)
+        SWITCH.format("    test %edi, %edi") + READING_CASE
+        + function("g", "    lea .Ltab(%rip), %rdx\n    lea .Lin(%rip), %rcx\n    mov %rcx, (%rdi)\n.Lin:\n    movslq (%rdx,%rsi,4), %rbx\n"
+                        "    add %rdx, %rbx\n    call helper\n    sub $8, %rsp\n    .cfi_adjust_cfa_offset 8\n    call helper\n    jmp *%rbx"),
         # through a pointer: a function whose address is taken reads them at its entry
         function("f", "    lea g(%rip), %rax\n    mov %rax, (%rdi)").replace("g(", "gg(") + "gg:\nreads: setc %al\n    ret\n",
     ],
@@ -62,6 +77,8 @@ def test_readers(assemble, src):
         function("f", "    cmp $3, %edi\n    ja .Lout\n    lea .Ltab(%rip), %rdx\n    movslq (%rdx,%rdi,4), %rax\n"
                       "    add %rdx, %rax\n    jmp *%rax\n.Lout:")
         + labels("case0", "case1", "case2", "case3") + CASES.replace("case0: ", "case0:\nreads: setc %cl\n    ") + REL_TABLE.format(".Ltab"),
+        # a tail call by a pointer: to a function, not to the switch's case, which reads what its jump kept
+        SWITCH.format("    test %edi, %edi") + READING_CASE + function("g", "    mov 8(%rdi), %rbx\n    call helper\n    jmp *%rbx"),
         # after a call that never returns: another block. A function that ends with the call shows it.
         function("f", "    test %edi, %edi\n    je 1f\n    call never\nreads: jne 2f\n1:  nop\n2:")
         + FUNC.format("g") + "    call never\n" + END + "    .hidden never\n    .globl never\nnever: hlt\n",

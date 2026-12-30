@@ -8,8 +8,10 @@
 
 Each run is a process of its own that rewrites one module into a temporary directory; the two
 revisions take turns, so a change of the machine's speed reaches both. Per module it reports
-the median seconds of every stage (`RewriteResult.seconds`: analyze, emit, assemble, write), of
-the whole process, and its peak memory with those of its children (`as`).
+the median seconds of every stage (`RewriteResult.seconds`: analyze, emit, assemble, write); the
+total, which is the time of the whole `rewrite()` call and so more than their sum (the layout, the
+loader's runtime and the JIT plan lie between the stages: "other"); and the peak memory of the
+process with those of its children (`as`).
 
 Wall time varies by a few percent between identical runs (the "noise" column is the base
 against itself: half the spread of its runs), so a difference below that says nothing. What the
@@ -39,7 +41,7 @@ DEFAULT = [
     "/usr/bin/ls", "/lib64/ld-linux-x86-64.so.2", LIBS + "libXi.so.6", LIBS + "libwayland-client.so.0", LIBS + "libc.so.6",
     LIBS + "libstdc++.so.6", "/usr/bin/python3.12", "/usr/bin/perl", LIBS + "libdav1d.so.7",
 ]
-STAGES = ("analyze", "emit", "assemble", "write")
+STAGES = ("analyze", "emit", "assemble", "write", "other")
 
 # Runs under either revision: uses only what both have.
 CHILD = """
@@ -52,11 +54,16 @@ if analyze_only:
     from bincfi.elf import ElfImage
     t = time.monotonic()
     a = analyze(ElfImage(Path(path).read_bytes(), path))
-    seconds = {"analyze": time.monotonic() - t}
+    total = time.monotonic() - t
+    seconds = {"analyze": total}
 else:
     from bincfi.rewrite.rewriter import rewrite
+    t = time.monotonic()
     r = rewrite(path, out)
-    a, seconds = r.analysis, r.seconds
+    total = time.monotonic() - t
+    a, seconds = r.analysis, dict(r.seconds)
+    seconds["other"] = total - sum(seconds.values())
+seconds["total"] = total
 counts = getattr(a, "counts", None)
 print(json.dumps({"seconds": seconds, "counts": counts and asdict(counts), "instructions": len(a.dis)}))
 """
@@ -76,7 +83,6 @@ def run(src: Path, path: str, analyze_only: bool) -> dict:
         if proc.returncode:
             raise SystemExit(f"{path}: the rewrite failed under {src} (exit {proc.returncode})")
         result = json.loads(out.read_text())
-    result["seconds"]["total"] = sum(result["seconds"].values())
     result["memory"] = usage.ru_maxrss / 1024
     return result
 

@@ -607,7 +607,10 @@ Open cases, and residue that was explained but not changed, are listed at the en
   external or interposable callee), an unresolved jump, bytes not decoded, an instruction whose
   effects are not modelled, recursion, more than 256 instructions for a callee or 1024 for one
   dispatch. The answer holds for the index, its copies and its bound check too. A callee that
-  waits for its own jump table (libXi's has one) is read again in the next round.
+  waits for its own jump table (libXi's has one) is read again in the next round. Nothing is asked
+  before the target is known to be a computed pointer: the expression shows it (a sum, a scaled
+  index, an entry), or, where the walk meets the call first (dav1d's `jmp *%r8`), the code before
+  the call does (`Walker._made_by_a_sum`). `call f; jmp *%rax` is an ordinary pointer.
 - **Why:** a direct call cannot be interposed, and a register that no instruction of the callee
   writes holds the same value after it, whatever the compiler had in mind. No function bounds
   are assumed: dav1d's helpers have no `.eh_frame` entry, and a path that leaves decoded code
@@ -622,7 +625,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   libpango, libpng, libavcodec, x264, libvpx and gdb are unchanged. No table lost a target.
 - **Test:** `tests/unit/test_clobbers.py` (callees that write the register in any way, on one path,
   in a nested call, in a case of their own switch; unknown callees; depth, budgets; the effects
-  of single instructions), corpus `ipa_ra` (the rewritten gcc-pie-O2 build stopped before the fix).
+  of single instructions; no query for ordinary pointers), corpus `ipa_ra` (the rewritten gcc-pie-O2 build stopped before the fix).
 - **Commit:** the commit "Analysis: registers a direct call leaves alone (JT-21)".
 
 ### JT-22 A table whose label lies inside the table before it (dav1d)
@@ -647,31 +650,56 @@ Open cases, and residue that was explained but not changed, are listed at the en
   entries follow, the first table keeps those words and the second starts after them. One table of
   the chain must provably start late: its first word is no target of its own, or one that is a
   target only by chance is followed by one that is not. From there it carries over to the
-  neighbours, as chance can hide it in a single table. A table counts from its base, also when a
+  neighbours, as chance can hide it in a single table.
+
+  A word can be an instruction from both bases (69 of the 167 borders in libdav1d have one). That says
+  nothing about whose it is, so evidence about the two destinations decides (`_settle`). First, a case
+  begins a block: a jump goes there, or the code before it does not fall through. The other reading
+  lies as far from the case as the two labels from each other, inside some block. Then, a case lies in a
+  function of the dispatch or of the table's certain cases. Last, a reading that begins no block is
+  not of a table whose certain cases all do, if the other table has cases that begin none (dav1d's
+  `ipred_cfl` runs into its `.s4` from the code before). One word settles all on its side of the
+  border. A word that nothing settles goes to neither table, unless its reading begins a block.
+  What enumeration had read from a neighbour's words, before the table or behind it, is dropped.
+
+  A table counts from its base, also when a
   site reads from a later word (`movslq 0xc(%r9,%r11,4)`: another site reads the ones before).
   Another object between a label and its table is skipped (dav1d keeps constants there).
   Entries are 4 bytes and count from the label, or 2 bytes and count from a label in the code
-  (`movzwl T-F(%r10,%r8,2),%r8d; add %r10,%r8`, F in %r10). Neighbours may differ in that: the
-  six 2-byte entries at 0x17d63e run on under 0x17d642, the label of a 4-byte table.
+  (`movzwl T-F(%r10,%r8,2),%r8d; add %r10,%r8`, F in %r10; `movswq` makes them signed, another kind
+  of table). Neighbours may differ in that: the six 2-byte entries at 0x17d63e run on under 0x17d642, the label of a 4-byte table.
+
+  *Functions nobody uses.* librav1e links dav1d's assembly and calls a part of it: 92 of its 319
+  dispatches lie in functions that nothing refers to. They get no table, as their code never runs, but
+  their labels lie among the others', and each looked like another object that ends the table before it.
+  Encoding through FFmpeg stopped (0x1924e0 to 0x1926e0, the fourth of five cases). These dispatches now
+  take part in the comparison without getting a table (`find_jump_tables`, `unreached`). Nothing names
+  the place where such a function begins either, so for the question about functions it is found by
+  walking back from the dispatch to where no known way leads in (`Walker.ways_in`).
 - **Why:** an entry is an offset from its own table's base, so a word shared by two tables says
-  itself whose it is. A word that is a target from both bases goes to both: choosing would leave
-  a real case without its target. Such words are the cost: 57 of libdav1d's 757 new targets are
-  not cases but other instructions of the same code (36 were there before, for the same reason).
-  In return 107 jumps are now labelled jump tables and check the CALL table only. Compilers
-  index from 0, so a module where every table starts at its first word is left after one read
-  per table. Nothing found by enumeration is removed.
-- **Checked** against the assembler's own labels, which Ubuntu's debug file of this build keeps
-  (`..@910.table`, `dav1d_put_8tap_avx2.w8`): with JT-23 and JT-24, none of the 837 cases of the
-  4-byte tables is missing. Of the 10,459 code labels 127 are not reached (2,854 before), all of
-  them the `.end` of an alignment, padding after a `ret`. The cost then is 80 of 1,348 new
-  targets that no label names.
-- **What left the tables:** 15 targets of libdav1d, the only ones among 50 modules. A 2-byte
-  entry was not known as one, so `F + entry` was read as code at a fixed stride of 1 (JT-9): F, F+1
-  and F+2, up to the first address that is no instruction. F is a function that starts with three
-  `push`es, so these allowed a jump past the first or the second.
-- **Test:** `tests/unit/test_adjacent.py` (chains, words that are targets of both, unnamed labels,
-  constants in between; compiled tables, separated ones and other kinds left alone; 2-byte
-  entries, neighbours of different sizes).
+  itself whose it is, but for the instructions met by chance. Compilers index from 0, so a module
+  where every table starts at its first word is left after one read per table.
+- **Checked** against the assembler's own labels, which the debug files of six builds keep
+  (`..@910.table`, `dav1d_put_8tap_avx2.w8`): Ubuntu's 1.4.1 and Debian's 0.7.1, 1.0.0, 1.5.1, 1.5.5
+  and 1.6.0. The rule was made on 1.4.1; 0.7.1 changed the order of its last two questions; the
+  other four were not looked at before. With JT-23 and JT-24 no case is missing in any (557 in
+  0.7.1, 1,233 to 1,311 in the others), and no word went to the wrong table. Of the 1,400 targets
+  of 1.4.1's assembly tables 2 have no label, 56 of 368 before. Both, `F+2` and `F+4`, are constants
+  behind the last table, and `F+2` was there before. Of the 10,459 code labels 127 are not reached
+  (2,854 before), all of them the `.end` of an alignment, padding after a `ret`. librav1e has no
+  labels, but the same code: 704 of its 862 such targets have the bytes of a labelled place of a
+  dav1d build, none those of the inside of a block; the rest is code no such build has.
+  For unused functions, 30 or 60% of the assembly functions of each build, chosen at random, were
+  declared unused, 36 times per build: the tables of the others were the same as with all functions
+  in use. Without the unused dispatches they lacked 42 to 110 cases on average, by build.
+- **What left the tables:** 57 targets of libdav1d and 17 of librav1e, the only ones among 50
+  modules. Most are words of a neighbour that are instructions by chance; two of them hit the label of
+  a loop. 15 were a 2-byte entry that was not known as one, so `F + entry` was read as code at a
+  fixed stride of 1 (JT-9): F, F+1 and F+2, up to the first address that is no instruction. F is a
+  function that starts with three `push`es, so these allowed a jump past the first or the second.
+- **Test:** `tests/unit/test_adjacent.py` (chains, unnamed labels, constants in between; words that are
+  targets of both: each kind of evidence, and none; compiled tables, separated ones and other kinds
+  left alone; 2-byte entries, signed ones, neighbours of different sizes; unused functions).
 - **Commit:** the commit "Analysis: jump tables whose label lies inside the table before (JT-22)";
   2-byte entries: the commit of JT-23.
 
@@ -720,9 +748,11 @@ Open cases, and residue that was explained but not changed, are listed at the en
   are walked once, as before. With 150 for every site, libc, libstdc++, python3.12, perl, libcrypto
   and GTK 3 give the same tables and targets as with 50, so the first window stays as it was.
 - **Not done:** dav1d also falls into labels whose address it takes, with the base set before them.
-  The walk still ends there (JT-10): in libdav1d and librav1e the dispatches behind such labels (11
-  and 9) read tables that other dispatches read too, so no target is missing; they keep the label
-  `ijmp`, which allows CALL and then RET targets.
+  The walk still ends there (JT-10). A second jump from a case, whose target was computed before the
+  first one, may stay without a table too (librav1e 0x199ccb: `add %r9,%rax; add %r9,%rcx; …; jmp
+  *%rax`, and in the case `jmp *%rcx`; its entries follow the first table's under the same label, and
+  are found with them). Both keep the label `ijmp`, which allows CALL and then RET targets. Their cases
+  are targets all the same: none of the labelled ones is missing in the six builds of JT-22.
 - **Test:** `tests/unit/test_assembly_tables.py` (distance, the window tried only for sums, nothing
   taken from before a label).
 - **Commit:** as JT-23.
@@ -1111,7 +1141,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Symptom:** the call stub (`subq`), the indirect call's lookup and the return check (`cmp`)
   each left flags of their own.
 - **Fix:** a module needs its flags kept if an instruction reads flags that nothing set since a
-  function's entry or since a call (`analysis/flags.py`). There (`__bincfi_keep_flags`) the call
+  function's entry or since a call (`analysis/flags.py`). Jumps in between are followed, a switch to its
+  cases too (`call compare; jmp *%rbx` to a case that starts with `jne`); from a jump that is neither
+  a switch nor a tail call the search goes on at every code pointer. There (`__bincfi_keep_flags`) the call
   stub's push writes none (`lea`, and the push sets the return address instead of the stub's
   `subq`), the return check uses `not`, `lea` and `jrcxz`, which write none, and the indirect call's
   lookup saves them with `lahf`/`seto`, as jumps do. Other modules get the same code as before:
@@ -1122,7 +1154,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `ret` returns where; a module without a reader cannot notice. An instruction the scan does not
   know counts as writing no flag, so a mistake costs time, not correctness. Left out: a word of data
   in a position-dependent program that points into the middle of a function (gdb: the bytes of a
-  string), and cases of a switch, which jumps reach. Flags do not cross from one module to
+  string), and cases of a switch that no such flags reach. A `push; ret` that goes to a case of a switch is
+  not followed; no code is known that does this. Flags do not cross from one module to
   another: glibc's lazy binding overwrites them in a call through the PLT, natively too.
 - **How common:** the four above. Of 220 other libraries of Ubuntu 24.04 (text of 20 kB to 1.2 MB) 5
   keep the flags without need, because of a call that never returns before other code. So does git,
@@ -1136,7 +1169,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Not checked:** AVX-512 paths; no such processor here.
 - **Test:** `test_rewrite_shapes::test_calls_and_returns_keep_the_flags` (all 64 combinations, at the
   callee's entry and after the return, five kinds of transfer),
-  `test_rewrite_shapes::test_assembly_that_reads_flags_after_a_call`, `tests/unit/test_flags.py`.
+  `test_rewrite_shapes::test_assembly_that_reads_flags_after_a_call`,
+  `test_rewrite_shapes::test_flags_that_reach_a_case_through_its_jump`, `tests/unit/test_flags.py`.
 - **Commit:** the commit "Calls and returns keep the flags where code reads them (RW-10)".
 
 ## Overlay

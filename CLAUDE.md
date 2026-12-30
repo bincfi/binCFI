@@ -71,7 +71,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Analysis entry; targets by class | analysis/module.py `analyze`; analysis/targets.py `TargetClass`, `classify_branches`, `label_jumps`, `*_code_pointers` |
 | Jump tables (backward walk, spill slots JT-20, function constants JT-18, assembly's tables JT-23, JT-24) | analysis/jumptables.py `Walker._step`, `Walker._function_constant`, `Walker._frame_escapes`, `find_jump_tables`, `enumerate_form` |
 | Jump tables: registers a direct call leaves alone (JT-21) | analysis/clobbers.py `CalleeEffects.preserved_by_callee`; analysis/registers.py `implicit_writes` (what an instruction writes besides its operands) |
-| Jump tables that share words with their neighbours (JT-22) | analysis/adjacent.py `recover`, `table_of` |
+| Jump tables that share words with their neighbours (JT-22) | analysis/adjacent.py `recover`, `_settle` (evidence), `table_of`; analysis/jumptables.py `_Code`, `Walker.ways_in` (unused functions) |
 | Flags across calls and returns (RW-10) | analysis/flags.py `flags_read_across`; runtime/lookup.s `__bincfi_keep_flags` |
 | M5d anchors (setjmp/longjmp, contexts, eh_return) | analysis/anchors.py `find_anchors` |
 | Rewrite pipeline | rewrite/rewriter.py `rewrite` → rewrite/emit.py `Emitter.emit` (RET/CALL tables' keys, header, `_abi_line`) → rewrite/mtt.py `build_table` |
