@@ -20,9 +20,12 @@ another referenced address begins (the next table).
 from __future__ import annotations
 
 import bisect
+from collections.abc import Set
 from dataclasses import dataclass, field, replace
 
+from bincfi.analysis.clobbers import CalleeEffects, Effect
 from bincfi.analysis.noreturn import callee_key
+from bincfi.analysis.registers import CALLEE_SAVED, GPR, STRING_WRITES, implicit_writes, reg64
 from bincfi.disasm import Disassembly, Flow, Insn
 from bincfi.elf import ElfImage
 from bincfi.elf import constants as C
@@ -39,25 +42,7 @@ FLAG_NEUTRAL_GAP = 4
 BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form resolves
 SPILL_SEARCH = 16  # instructions to walk back from a reload to its store (JT-20)
 
-CALLER_SAVED = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
-CALLEE_SAVED = frozenset({"rbx", "rbp", "r12", "r13", "r14", "r15"})
 EPILOGUE = frozenset({"pop", "add", "lea", "leave", "endbr64"})  # between a callee-saved restore and its return
-
-_ALIASES: dict[str, str] = {}
-for _r in "abcd":
-    for _n in (f"e{_r}x", f"{_r}x", f"{_r}l", f"{_r}h"):
-        _ALIASES[_n] = f"r{_r}x"
-for _r in ("si", "di", "bp", "sp"):
-    for _n in (f"e{_r}", _r, f"{_r}l"):
-        _ALIASES[_n] = f"r{_r}"
-for _i in range(8, 16):
-    for _s in ("d", "w", "b"):
-        _ALIASES[f"r{_i}{_s}"] = f"r{_i}"
-
-
-def reg64(name: str | None) -> str | None:
-    return _ALIASES.get(name, name) if name else name
-
 
 # -- symbolic linear expressions ---------------------------------------------------------
 
@@ -137,7 +122,7 @@ def _mem_lin(insn: Insn) -> Lin | None:
         return None
     if m.base == "rip":
         return Lin(insn.rip_ref or 0)
-    if m.base and reg64(m.base) not in _GPR:
+    if m.base and reg64(m.base) not in GPR:
         return None  # segment-relative or unusual base
     out = Lin(m.disp & MASK)
     if m.base:
@@ -146,41 +131,6 @@ def _mem_lin(insn: Insn) -> Lin | None:
         idx = Lin.var(reg64(m.index)).times(m.scale)
         out = out.plus(idx) if (out is not None and idx is not None) else None
     return out
-
-
-_GPR = frozenset(
-    ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"] + [f"r{i}" for i in range(8, 16)]
-)
-
-# The registers a string instruction writes besides memory (and %rcx under a rep prefix).
-_STRING_WRITES = {
-    "movs": {"rsi", "rdi"},
-    "cmps": {"rsi", "rdi"},
-    "stos": {"rdi"},
-    "scas": {"rdi"},
-    "lods": {"rsi", "rax"},
-}
-
-
-def _implicit_writes(insn: Insn) -> set[str]:
-    m = insn.mnemonic
-    if insn.flow is Flow.CALL:
-        return set(CALLER_SAVED)
-    if insn.flow is Flow.SYSCALL:
-        return {"rax", "rcx", "r11"}
-    if m in ("div", "idiv", "mul", "cqo", "cdq", "rdtsc", "rdtscp"):
-        return {"rax", "rdx"} | ({"rcx"} if m == "rdtscp" else set())
-    if m == "cpuid":
-        return {"rax", "rbx", "rcx", "rdx"}
-    if m[:4] in _STRING_WRITES and m[4:] in ("b", "w", "d", "q") and not (m[:4] in ("movs", "cmps") and insn.reg_ops):
-        # A string instruction (SSE's movsd/cmpsd have register operands) steps only its own
-        # pointers, and %rcx under a rep prefix: `rep movsq` between a table's base and its
-        # dispatch leaves the base in %rax (docs/cases.md JT-19).
-        rep = any(p.startswith("rep") for p in insn.prefixes.split())
-        return _STRING_WRITES[m[:4]] | ({"rcx"} if rep else set())
-    if m in ("xchg", "xadd", "cmpxchg"):
-        return {reg64(r) for r in insn.reg_ops} | {"rax"}
-    return set()
 
 
 # A stack slot as a variable of the walk: `slot:rsp+0x18`. A table base the compiler spilled
@@ -225,7 +175,7 @@ def _may_write_slot(insn: Insn, name: str, escaped: bool) -> bool:
         writes = bool(ops) and "[" in ops[0] and m not in _READS_FIRST
     if not writes:
         return False
-    if m[:4] in _STRING_WRITES:
+    if m[:4] in STRING_WRITES:
         return escaped  # rep stos/movs: through %rdi, any length
     addr = _mem_lin(insn)
     if addr is None or addr.mem is not None:
@@ -263,7 +213,7 @@ def _dest(insn: Insn) -> str | None:
     ops = _operands(insn)
     if ops and ops[0] in insn.reg_ops:
         r = reg64(ops[0])
-        return r if r in _GPR else None
+        return r if r in GPR else None
     return None
 
 
@@ -381,9 +331,15 @@ class Walker:
     table_edges: dict[int, set[int]] = field(default_factory=dict, init=False)
     function_constants: dict[tuple, int | None] = field(default_factory=dict, init=False)
     escapes: dict[tuple[int, int] | None, bool] = field(default_factory=dict, init=False)
+    calls: CalleeEffects | None = None  # what direct calls leave alone (JT-21)
+    # The last resolve() followed every path to a form, and each had a bound: what it found is
+    # all the jump can do.
+    whole: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         insns = self.dis.insns
+        if self.calls is None:
+            self.calls = CalleeEffects(self.image, self.dis)
         for k, insn in enumerate(insns):
             if insn.target is not None and insn.flow in (Flow.JMP, Flow.JCC):
                 self.preds.setdefault(insn.target, []).append(k)
@@ -404,12 +360,22 @@ class Walker:
             prev, nxt = insns[j], insns[j + 1]
             if prev.addr + prev.size != nxt.addr or nxt.addr in self.preds or prev.flow is not Flow.NONE:
                 return False
-            if _dest(prev) == "rax" or "rax" in _implicit_writes(prev):
+            if _dest(prev) == "rax" or "rax" in implicit_writes(prev):
                 return prev.mnemonic == "lea" and prev.rip_ref in slots
         return False
 
-    def _writes(self, insn: Insn) -> set[str]:
-        return {"rax"} if insn.addr in self.tlsdesc else _implicit_writes(insn)
+    def _writes(self, insn: Insn, wanted: Set[str]) -> Set[str]:
+        """The registers `insn` may write besides its first operand, as far as `wanted` needs to
+        know: the walk gives the registers its state depends on, and only for those is a direct
+        call's callee looked into (JT-21)."""
+        if insn.addr in self.tlsdesc:
+            return {"rax"}
+        writes = implicit_writes(insn)
+        if insn.flow is Flow.CALL and insn.target is not None:
+            for r in writes & wanted:
+                if self.calls.preserved_by_callee(insn.target, r) is Effect.PRESERVED:
+                    writes.discard(r)
+        return writes
 
     def add_table_edges(self, site: int, targets: list[int]) -> None:
         """A resolved table's jump is a predecessor of each of its targets: a case block
@@ -504,7 +470,7 @@ class Walker:
         op, n = check
         if reg64(op) in st.aliases or op in st.aliases:
             st.bound = n
-        elif reg64(op) in _GPR:
+        elif reg64(op) in GPR:
             st.candidates = st.candidates | {(reg64(op), n)}
 
     @staticmethod
@@ -527,7 +493,7 @@ class Walker:
         expr, unknowns, aliases, sext = st.expr, st.unknowns, st.aliases, st.sext
         bound, candidates = st.bound, st.candidates
         live = expr.all_vars()
-        for r in self._writes(insn):
+        for r in self._writes(insn, live | aliases | sext | {c[0] for c in candidates}):
             aliases -= {r}
             sext -= {r}
             candidates = frozenset(c for c in candidates if c[0] != r)
@@ -544,7 +510,7 @@ class Walker:
             ops = _operands(insn)
             if len(ops) == 2 and "[" in ops[0] and ops[1] in insn.reg_ops and insn.mem.size == 8:
                 addr, src = _mem_lin(insn), reg64(ops[1])
-                if addr is not None and addr == expr.mem.addr and addr.vars() <= {"rsp", "rbp"} and src in _GPR:
+                if addr is not None and addr == expr.mem.addr and addr.vars() <= {"rsp", "rbp"} and src in GPR:
                     expr = Lin(expr.const, expr.terms, None).plus(Lin.var(src))
                     if expr is None:
                         return None
@@ -554,7 +520,7 @@ class Walker:
             ops = _operands(insn)
             if insn.mnemonic == "mov" and insn.mem is not None and insn.mem.size == 8 and len(ops) == 2 and "[" in ops[0] and ops[1] in insn.reg_ops:
                 name, src = _slot_name(_mem_lin(insn)), reg64(ops[1])
-                if name in slots and src in _GPR:
+                if name in slots and src in GPR:
                     expr = expr.subst(name, Lin.var(src))
                     if expr is None:
                         return None
@@ -562,7 +528,7 @@ class Walker:
             for name in slots:
                 base = _slot_base(name)
                 # a write that may reach it, or a change of its base, ends it
-                if _dest(insn) == base or base in self._writes(insn) or insn.mnemonic in ("push", "pop", "leave", "enter") or _may_write_slot(insn, name, self._frame_escapes(insn.addr)):
+                if _dest(insn) == base or base in self._writes(insn, {base}) or insn.mnemonic in ("push", "pop", "leave", "enter") or _may_write_slot(insn, name, self._frame_escapes(insn.addr)):
                     tok = f"?{name}@{insn.addr:x}"
                     expr = expr.subst(name, Lin.var(tok))
                     if expr is None:
@@ -644,8 +610,7 @@ class Walker:
         """The constant that `reg` holds just before instruction `pos`, looked up far back
         (a table base loaded once before a loop, e.g. getopt dispatch in main). Every
         definition found on any backward path must be the same RIP-relative `lea` or
-        immediate `mov`; any other definition, or a call clobbering a caller-saved `reg`,
-        gives None. Paths that reach the function entry without a definition are ignored."""
+        immediate `mov`; any other definition, or a call that may write `reg`, gives None. Paths that reach the function entry without a definition are ignored."""
         values: set[int] = set()
         seen: set[int] = set()
         work = [pos]
@@ -658,7 +623,7 @@ class Walker:
                 seen.add(p)
                 steps += 1
                 insn = self.dis.insns[p]
-                if reg in self._writes(insn):
+                if reg in self._writes(insn, {reg}):
                     return None
                 if _dest(insn) == reg:
                     if insn.mnemonic == "lea" and insn.rip_ref is not None:
@@ -726,7 +691,7 @@ class Walker:
         for f in parts:
             insns = self.dis.between(*f)
             for k, insn in enumerate(insns):
-                if reg in self._writes(insn):
+                if reg in self._writes(insn, {reg}):
                     return None
                 if _dest(insn) != reg:
                     continue
@@ -779,7 +744,11 @@ class Walker:
         seen: set[tuple] = set()
         found: dict[Form, int | None] = {}  # form without bound -> best bound seen
 
+        self.calls.begin_site()
+        self.whole = True
+
         def record(form: Form, bound: int | None) -> None:
+            self.whole &= bound is not None
             key = replace(form, bound=None)
             old = found.get(key, "absent")
             if old == "absent" or (bound is not None and (old is None or bound > old)):
@@ -798,6 +767,8 @@ class Walker:
                         record(form, form.bound)
                         continue
                     st.pending, st.search_left = form, BOUND_SEARCH
+                elif not preds:
+                    self.whole = False
             if st.pending is not None:
                 if st.bound is not None:
                     record(st.pending, st.bound)
@@ -810,6 +781,7 @@ class Walker:
                 insn = self.dis.insns[p]
                 nxt = self._across_table_edge(insn, p, st) or self._step(insn, st)
                 if nxt is None:
+                    self.whole = False
                     continue
                 if nxt.bound is None and insn.flow is Flow.JCC:
                     self._apply_bound_check(insn, p, nxt)
@@ -822,6 +794,7 @@ class Walker:
                 seen.add(key)
                 stack.append(nxt)
         # Leftover bound searches when the step budget ran out.
+        self.whole &= not stack
         for st in stack:
             if st.pending is not None:
                 record(st.pending, st.bound)
@@ -921,9 +894,9 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
 
 def find_jump_tables(
     image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
-    noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (),
+    noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (), calls: CalleeEffects | None = None,
 ) -> list[JumpTable]:
-    walker = Walker(image, dis, entries, noreturn, tuple(frames))
+    walker = Walker(image, dis, entries, noreturn, tuple(frames), calls=calls)
     # Where an unbounded table ends: the next address code names, but an indexed load's only
     # where a resolved table starts there (clang -O0 loads the entry first: `mov
     # T(,%rax,8),%rcx; jmp *%rcx`), not a lookup array read from index 1 (JT-12).
@@ -945,10 +918,10 @@ def find_jump_tables(
         resolved = []
         for jmp in pending:
             forms = [f for f in walker.resolve(jmp) if not (sections and f.table is not None and not any(lo <= f.table < hi for lo, hi in sections))]
-            resolved.append((jmp, forms))
+            resolved.append((jmp, forms, walker.whole and not later, walker.calls.waiting))
             starts |= {f.table for f in forms if f.table is not None}
         stops = sorted(refs | (loads & starts))
-        for jmp, forms in resolved:
+        for jmp, forms, whole, waiting in resolved:
             found = []
             for form in forms:
                 targets = enumerate_form(image, dis, form, stops)
@@ -957,6 +930,10 @@ def find_jump_tables(
             new += found
             if not found:
                 left.append(jmp)
+                if waiting:
+                    walker.calls.blocked.add(jmp.addr)
+            elif whole and all(len(t.targets) == t.form.bound for t in found) and len(found) == len(forms):
+                walker.calls.establish(jmp.addr, (t for table in found for t in table.targets))
         if not new:
             break
         out += new

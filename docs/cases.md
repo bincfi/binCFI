@@ -585,6 +585,46 @@ Open cases, and residue that was explained but not changed, are listed at the en
   register in a function that takes no frame address, do not).
 - **Commit:** the commit "Analysis: a table base reloaded from its spill slot (JT-20)"; the writes that end a slot: the commit "Review of PR #21: blob pointers, blob exits, JT-20's slot writes".
 
+### JT-21 A table base in a caller-saved register across a direct call (libXi, libwayland-client, dav1d)
+- **Transfer:** a switch's jump table (`lea T(%rip),%r9; …; call f; …; movslq (%r9,%rax,4),%rax;
+  add %r9,%rax; notrack jmp *%rax`), analysis/clobbers.py, asked by analysis/jumptables.py
+  `Walker._writes`.
+- **Where:** libXi 1.8.1 (Ubuntu 24.04), the dispatch at 0x6504 across `call 0x38a0`, base in
+  %r9: every GTK 3 program on X11 runs it at start-up (issue #19: gedit and evince stopped with
+  "CFI violation: ijmp at … to …"). libwayland-client 1.22, 0x5759 (base in %r11) and 0x6b89
+  (%r10) across `call 0x5660`. libdav1d 1.4.1: about a hundred dispatches of its assembly, where
+  the target itself is in %r8 across the call of a helper (`call bidir_avg; jmp *%r8`).
+- **Shape:** GCC's `-fipa-ra` (on at -O2) knows which registers a local callee writes and keeps
+  the table's base in another caller-saved register across the call. Assembly does the same with
+  its own helpers. Clang 18 does not (corpus `ipa_ra`: only gcc -O2 builds have the shape).
+- **Symptom:** the walk took every call as a write of all nine caller-saved registers, so the
+  base became unknown. The table was not resolved and its cases were in no target class. No
+  override helped: a relaxed jump may go to CALL or RET targets, and the cases were neither.
+- **Fix:** when a direct call would end the value of a register the walk needs, the callee's code
+  is read: every path from its entry, through direct jumps, jump tables whose targets are all
+  known, and direct calls (two levels), must reach a `ret`, and none may write the register.
+  Everything else counts as a write, as before: an indirect call, a jump through the GOT (so any
+  external or interposable callee), an unresolved jump, bytes not decoded, an instruction whose
+  effects are not modelled, recursion, more than 256 instructions for a callee or 1024 for one
+  dispatch. The answer holds for the index, its copies and its bound check too. A callee that
+  waits for its own jump table (libXi's has one) is read again in the next round.
+- **Why:** a direct call cannot be interposed, and a register that no instruction of the callee
+  writes holds the same value after it, whatever the compiler had in mind. No function bounds
+  are assumed: dav1d's helpers have no `.eh_frame` entry, and a path that leaves decoded code
+  gives up. What an instruction writes comes from three sources together, as Capstone 5.0.7
+  alone misses some (`rdssp`'s destination, %rax of `cmpxchg` and `xlatb`, `rdpkru`'s and
+  `syscall`'s registers). Checked against the processor: nine programs single-stepped, 21,671
+  different instructions of 120 mnemonics, no register changed that the model leaves out (two
+  steps over `cpuid` also covered the next instruction, an effect of the virtual machine).
+  Nothing is computed ahead: libc, libstdc++, python3.12 and perl ask nothing or next to
+  nothing. `compare_analysis.py`: libXi gains 6 targets and libwayland-client 7, the 13 of
+  issue #19; libdav1d 88; libc, libstdc++, python3.12, perl, libcrypto, GTK 3, glib, libX11,
+  libpango, libpng, libavcodec, x264, libvpx and gdb are unchanged. No table lost a target.
+- **Test:** `tests/unit/test_clobbers.py` (callees that write the register in any way, on one path,
+  in a nested call, in a case of their own switch; unknown callees; depth, budgets; the effects
+  of single instructions), corpus `ipa_ra` (the rewritten gcc-pie-O2 build stopped before the fix).
+- **Commit:** the commit "Analysis: registers a direct call leaves alone (JT-21)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)

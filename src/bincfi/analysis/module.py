@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from bincfi.analysis.eh import EhInfo
+from bincfi.analysis.clobbers import CalleeEffects, Counts
 from bincfi.analysis.jumptables import JumpTable, find_jump_tables, gap_table_targets
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.noreturn import noreturn_callees
@@ -38,6 +39,7 @@ class Analysis:
     seconds: float
     kcfi_checks: list[int]  # clang kCFI check sites; such binaries are not supported
     jump_evidence: dict[int, JumpEvidence]  # per indirect jump (IJ, TAIL, JTAB): why it got its label
+    counts: Counts = field(default_factory=Counts)  # work of the callee queries (scripts/rewrite_bench.py)
 
 
 def _first_at_or_after(dis: Disassembly, addr: int) -> int:
@@ -109,6 +111,7 @@ def analyze(
     }
     noreturn = noreturn_callees(dis, eh.frame_entries)
     frames = tuple(sorted((f.code_start, f.end) for f in eh.frame_entries if f.end > f.code_start))
+    calls = CalleeEffects(image, dis)
     while True:
         roots = set(dis.anchors) | set(targets.classes) | fde_code
         new_reach = dis.reachable_from(roots)
@@ -121,8 +124,10 @@ def analyze(
         todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
         entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
-        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames)
+        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls)
         tables += new_tables
+        done -= calls.blocked - {jt.site for jt in new_tables}  # a callee's table may still be found (JT-21)
+        calls.blocked.clear()
         targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
 
     tell(0.96)
@@ -133,8 +138,8 @@ def analyze(
         if more:
             return analyze(image, frozenset(more), report)
 
-    calls = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
-    targets.add(dis, (i.end for i in calls), TargetClass.RA)
+    call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
+    targets.add(dis, (i.end for i in call_sites), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)
     evidence = label_jumps(dis, eh, branches, tables)
-    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence)
+    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts)

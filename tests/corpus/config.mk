@@ -32,7 +32,7 @@ GTFLAGS := -Wl,--emit-relocs
 # dlopen is in libdl before glibc 2.34; from 2.34 on -ldl links an empty archive
 LDLIBS := -ldl
 
-C_PROGS := fptr switch tailcall setjmp ucontext signals varargs threads_tls dlopen ifunc ctors computed_goto
+C_PROGS := fptr switch tailcall setjmp ucontext signals varargs threads_tls dlopen ifunc ctors computed_goto ipa_ra
 CXX_PROGS := virtual exceptions
 OTHER := datatext fptr_lazy
 PROGS := $(C_PROGS) $(CXX_PROGS) $(OTHER)
