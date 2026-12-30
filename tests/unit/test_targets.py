@@ -719,6 +719,158 @@ def test_unbounded_table_stops_at_the_next_referenced_object(assemble):
     assert sorted(by_site.values(), key=min) == [{c[0], c[1]}, {c[2], c[3]}]
 
 
+# What lies between LLVM 17's function (0x37dcf40) and the next: a 13-byte nop and three zero bytes,
+# which do not decode up to where the next function starts.
+UNDECODABLE = "    .byte 0x66,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0, 0,0,0\n"
+GUARD = """
+    and $0x7f, %edi
+    lea -9(%rdi), %rcx
+    cmp $119, %rcx
+    jae 1f
+    ret
+1:"""
+IMPOSSIBLE = "case0 .Lend .Lend case1 .Lend case2 case2 .Lend case3"
+
+
+def impossible_cases(guard: str, padding: str, entries: str, frame: bool = True, after: str = "") -> str:
+    """A switch whose impossible cases lead to `.Lend`, where its function ends (JT-25)."""
+    table = "".join(f"    .long {e}-.Ltab\n" for e in entries.split())
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + guard
+        + """
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    notrack jmp *%rax
+"""
+        + CASES
+        + ".Lend:\n"
+        + END
+        + padding
+        + FUNC.format("f_next")
+        + f"""
+{after}
+    ret
+"""
+        + END
+        + f"""
+    .section .rodata
+    .p2align 2
+.Ltab:
+{table}
+.Lafter: .long case3-.Ltab, 0x7ffffff0
+    .text
+"""
+    )
+    return src if frame else src.replace(".cfi_startproc", "").replace(".cfi_endproc", "")
+
+
+@pytest.mark.parametrize("padding", [UNDECODABLE, "    .p2align 4\n    nopw 0(%rax,%rax)\n"], ids=["undecodable", "nop"])
+@pytest.mark.parametrize("guard", [GUARD, ""], ids=["guard", "no-guard"])
+def test_impossible_cases_do_not_end_a_table(assemble, guard, padding):
+    # LLVM 17, 0x37dcf86: clang writes the end of the function for cases that cannot happen (JT-25).
+    # The table was read to the first of them, unless the padding there looked like code.
+    a = analyze(ElfImage.from_path(assemble(impossible_cases(guard, padding, IMPOSSIBLE))))
+    (jt,) = a.jump_tables
+    end = sym(a.image, "case3") + 6
+    assert jt.form.bound is None
+    assert a.dis.is_boundary(end) == (padding != UNDECODABLE)
+    assert set(jt.targets) - {end} == cases(a.image)
+    if padding == UNDECODABLE:
+        assert end not in a.targets.classes
+
+
+def test_other_entries_that_are_no_code_still_end_a_table(assemble):
+    # 1 byte into an instruction, and 1 byte past the function's end
+    for word in ("case1+1", ".Lend+1"):
+        src = impossible_cases("", UNDECODABLE, f"case0 .Lend case1 {word} case2 case3")
+        a = analyze(ElfImage.from_path(assemble(src)))
+        (jt,) = a.jump_tables
+        assert set(jt.targets) == {sym(a.image, "case0"), sym(a.image, "case1")}
+
+
+def test_table_ends_at_the_next_object_after_an_impossible_case(assemble):
+    # Without the reference to .Lafter, its first word would still read as case3.
+    for after, last in (("    lea .Lafter(%rip), %rax\n    mov (%rax), %eax", []), ("", ["case3"])):
+        src = impossible_cases("", UNDECODABLE, "case0 case1 .Lend", after=after)
+        a = analyze(ElfImage.from_path(assemble(src)))
+        (jt,) = a.jump_tables
+        assert set(jt.targets) == {sym(a.image, c) for c in ["case0", "case1", *last]}
+
+
+def test_impossible_cases_without_an_eh_frame_range(assemble):
+    # Nothing says where the function ends: reading stops there, as at any entry that is no code.
+    a = analyze(ElfImage.from_path(assemble(impossible_cases("", UNDECODABLE, IMPOSSIBLE, frame=False))))
+    (jt,) = a.jump_tables
+    assert set(jt.targets) == {sym(a.image, "case0")}
+
+
+@pytest.mark.parametrize("check", ["    cmp $6002, %edi\n    ja 1f\n", ""], ids=["bound", "no-bound"])
+def test_table_with_thousands_of_entries(assemble, check):
+    # LLVM's switches over the numbers of its intrinsics have up to 30,196 entries (JT-26).
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + check
+        + """
+    lea .Ltab(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    notrack jmp *%rax
+1:  ret
+"""
+        + CASES
+        + END
+        + """
+    .section .rodata
+    .p2align 2
+.Ltab: .long case0-.Ltab
+    .rept 6000
+    .long case1-.Ltab
+    .endr
+    .long case2-.Ltab, case3-.Ltab
+    .text
+"""
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert jt.form.bound == (6003 if check else None)
+    assert len(jt.targets) == 6003 and set(jt.targets) == cases(a.image)
+
+
+def test_table_base_loaded_thousands_of_instructions_before(assemble):
+    # LLVM 17, 0x1729ccb: %rbx is something else first, then the table's base, which the search found
+    # only after more than 4,000 steps back from the dispatch (JT-26).
+    src = (
+        "    .text\n"
+        + labels("case0", "case1", "case2", "case3")
+        + FUNC.format("f_switch")
+        + """
+    push %rbx
+    lea 0x768(%rsi), %rbx
+    mov %rbx, (%rsi)
+    lea .Ltab(%rip), %rbx
+    .rept 6000
+    incl (%rsi)
+    .endr
+2:  mov (%rsi), %edi
+    movslq (%rbx,%rdi,4), %rax
+    add %rbx, %rax
+    notrack jmp *%rax
+"""
+        + CASES.replace("ret", "jmp 2b", 1)
+        + END
+        + REL_TABLE.format(".Ltab")
+    )
+    a = analyze(ElfImage.from_path(assemble(src)))
+    (jt,) = a.jump_tables
+    assert set(jt.targets) == cases(a.image)
+
+
 def test_non_pie_absolute_table(assemble):
     src = (
         "    .text\n"

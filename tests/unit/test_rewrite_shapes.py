@@ -190,6 +190,59 @@ def test_jump_table_keeps_red_zone_and_flags(assemble, tmp_path, kind):
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_switch_with_impossible_cases(assemble, tmp_path, kind):
+    # clang writes the end of the function for a case that cannot happen; here, as in LLVM 17,
+    # the padding there does not decode (docs/cases.md JT-25). Every real case runs.
+    body = r"""
+    .globl _start
+_start:
+    xor %ebx, %ebx
+    xor %r12d, %r12d
+    lea real(%rip), %r13
+1:  movzbl (%r13,%r12), %edi
+    call pick
+    lea (%rbx,%rbx,4), %rbx
+    add %rax, %rbx
+    inc %r12d
+    cmp $4, %r12d
+    jne 1b
+    cmp $194, %rbx                  # 1, 2, 3, 4 as digits in base 5
+    jne 2f
+    SAY ok
+    EXIT 0
+2:  EXIT 3
+    .type pick,@function
+pick:
+    .cfi_startproc
+    lea table(%rip), %rdx
+    movslq (%rdx,%rdi,4), %rax
+    add %rdx, %rax
+    notrack jmp *%rax
+c1: mov $1, %eax
+    ret
+c2: mov $2, %eax
+    ret
+c3: mov $3, %eax
+    ret
+c4: mov $4, %eax
+    ret
+end:
+    .cfi_endproc
+    .byte 0x66,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0, 0,0,0
+    .type next,@function
+next:
+    .cfi_startproc
+    ret
+    .cfi_endproc
+    .section .rodata
+real: .byte 0, 3, 4, 7
+    .p2align 2
+table: .long c1-table, end-table, end-table, c2-table, c3-table, end-table, end-table, c4-table
+"""
+    check_same(assemble, tmp_path, body, kind)
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_ret_imm16(assemble, tmp_path, kind):
     body = r"""
     .globl _start
