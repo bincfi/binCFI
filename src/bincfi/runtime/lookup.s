@@ -48,10 +48,20 @@
 # __bincfi_ij); .bincfi.sites records where each site's call is.
 #
 # ret, plt and icall are function-boundary transfers: memory below the stack pointer is dead
-# there (the SysV red zone belongs to a leaf function, and a call or return ends it), and
-# flags are not preserved across calls. They save scratch registers just below %rsp. An
-# indirect jump can sit in a leaf function whose red zone [F-128, F) is live, and flags may
-# be live too: the site moves below the red zone first, and the routine saves the flags.
+# there (the SysV red zone belongs to a leaf function, and a call or return ends it). They
+# save scratch registers just below %rsp. An indirect jump can sit in a leaf function whose
+# red zone [F-128, F) is live: the site moves below the red zone first.
+#
+# The flags: they are live at a jump, which always keeps them (lahf/seto). At a call or a
+# return a compiler's are dead, but an assembler's may not be (docs/cases.md RW-10: a helper
+# that answers in ZF, a carry that is an argument, a `cmp` before the call whose `jge` comes
+# after it). `__bincfi_keep_flags` is 1 in a module with code that reads flags from across a
+# call or a return (analysis/flags.py): there the call stub, icall and the return check keep
+# them, which costs a little in every call. plt never does: its callee is another module's
+# function, and ld.so's lazy binding writes them there.
+#
+# The routines every call and return runs (ret, the call stub's push, plt, icall) start a cache
+# line: with the same code placed elsewhere a loop of virtual calls took a fifth to a third longer.
 #
 # Unwind information: every routine has an FDE (`.cfi_*`; gas writes them into the module's
 # new .eh_frame, rewrite/ehframe.py), so an unwinder in a signal handler goes through a routine
@@ -178,19 +188,31 @@
 # A function-boundary routine (ret, plt, icall): 8(%rsp) := the translation of the target
 # found in `table`; targets outside the module go to the dispatcher in `slot`. With `jit`
 # (a JIT engine's module, for icall): runtime/jit.s BINCFI_JIT_OTHER, with the call's return
-# slot at 16(%rsp), and BINCFI_JIT_INSIDE for a target of its own in no table.
-.macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot, jit=0
+# slot at 16(%rsp), and BINCFI_JIT_INSIDE for a target of its own in no table. With `flags` it
+# keeps the flags.
+.macro BINCFI_BOUNDARY name, kind, table, shift, mask, slot, flags, jit=0
+	.balign 64
 	.type	\name, @function
 \name:
 	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
+.if \flags
+	lahf					# SF ZF AF PF CF -> %ah
+	seto	%al				# OF -> %al
+	mov	%rax, -32(%rsp)
+.endif
 	mov	8(%rsp), %rax
 	BINCFI_LOOKUP \table, \shift, \mask, .Lbother\@, .Lbinside\@
 .Lbfound\@:
 	mov	%rax, 8(%rsp)
 .Lbgo\@:
+.if \flags
+	mov	-32(%rsp), %rax
+	add	$0x7f, %al			# OF := (%al == 1)
+	sahf
+.endif
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
@@ -217,19 +239,35 @@
 
 # Returns: `call __bincfi_ret; nopl; ret [$n]` (8(%rsp) = R). The top entry must be R: it
 # is popped, and the original `ret` pops its R'. Any other R is a violation (CET's #CP).
+# To keep the flags, R - top is taken with not and lea and tested with jrcxz.
+	.balign 64
 	.type	__bincfi_ret, @function
 __bincfi_ret:
 	.cfi_startproc
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%gs:BINCFI_SS_SSP, %rax
+.if __bincfi_keep_flags
+	mov	(%rax), %rcx
+	not	%rcx				# -top - 1
+	mov	8(%rsp), %rax			# R
+	lea	1(%rax,%rcx), %rcx		# R - top
+	jrcxz	1f
+	jmp	.Lbincfi_ss_bad
+1:	mov	%gs:BINCFI_SS_SSP, %rax
+.else
 	mov	8(%rsp), %rcx			# R
 	cmp	(%rax), %rcx
 	jne	.Lbincfi_ss_bad
+.endif
 	mov	%gs:BINCFI_SS_TWIN, %rcx
 	mov	(%rax,%rcx), %rcx		# R'
 	mov	%rcx, 8(%rsp)			# the original ret pops R'
+.if __bincfi_keep_flags
+	lea	8(%rax), %rax
+.else
 	add	$8, %rax
+.endif
 	mov	%rax, %gs:BINCFI_SS_SSP	# pop
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
@@ -275,10 +313,16 @@ __bincfi_ret_jump:
 	mov	%rax, -8(%rsp)
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
+	lahf
+	seto	%al
+	mov	%rax, -32(%rsp)
 	mov	8(%rsp), %rax
 	BINCFI_LOOKUP __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, .Lrj_other, .Lrj_ret
 .Lrj_found:
 	mov	%rax, 8(%rsp)
+	mov	-32(%rsp), %rax
+	add	$0x7f, %al
+	sahf
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
@@ -301,7 +345,9 @@ __bincfi_ret_jump:
 # A call stub's push (rewrite/emit.py _call_with_stub): entered by `call` from the stub,
 # whose next instruction is `subq $(R'-R), (%rsp)` with a 32-bit immediate (48 81 2c 24
 # imm32). (%rsp) = that instruction, 8(%rsp) = R'. SSP moves first: a signal frame pushed in
-# between goes below the new entry.
+# between goes below the new entry. To keep the flags, that instruction is
+# `nopl R-R'(%rax,%rax)` (0f 1f 84 00 disp32) and this routine turns 8(%rsp) into R.
+	.balign 64
 	.type	__bincfi_ss_push, @function
 __bincfi_ss_push:
 	.cfi_startproc
@@ -309,15 +355,26 @@ __bincfi_ss_push:
 	mov	%rcx, -16(%rsp)
 	mov	%rdx, -24(%rsp)
 	mov	%gs:BINCFI_SS_SSP, %rax
+.if __bincfi_keep_flags
+	lea	-8(%rax), %rax
+.else
 	sub	$8, %rax
+.endif
 	mov	%rax, %gs:BINCFI_SS_SSP
 	mov	8(%rsp), %rcx			# R'
 	mov	%gs:BINCFI_SS_TWIN, %rdx
 	mov	%rcx, (%rax,%rdx)
 	mov	(%rsp), %rdx
+.if __bincfi_keep_flags
+	movslq	4(%rdx), %rdx			# the stub's nopl: R - R'
+	lea	(%rcx,%rdx), %rcx
+	mov	%rcx, (%rax)			# R
+	mov	%rcx, 8(%rsp)			# the return address the callee sees
+.else
 	movslq	4(%rdx), %rdx			# the stub's subq immediate: R' - R, as subq extends it
 	sub	%rdx, %rcx
 	mov	%rcx, (%rax)			# R
+.endif
 	mov	-8(%rsp), %rax
 	mov	-16(%rsp), %rcx
 	mov	-24(%rsp), %rdx
@@ -411,8 +468,8 @@ __bincfi_ss_commit:
 	BINCFI_JIT_ROUTINES			# runtime/jit.s: the JIT gate
 .endif
 
-	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call
-	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call, __bincfi_jit_engine
+	BINCFI_BOUNDARY __bincfi_plt, .Lbincfi_kind_plt, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call, 0
+	BINCFI_BOUNDARY __bincfi_icall, .Lbincfi_kind_icall, __bincfi_mtt_call, __bincfi_call_shift, __bincfi_call_mask, __bincfi_link_call, __bincfi_keep_flags, __bincfi_jit_engine
 
 # A jump to the return address on top of the shadow stack is a return made with a jump: the
 # resume of a coroutine switch (boost.context's `jmp *%r8`, docs/cases.md SS-14). It pops the

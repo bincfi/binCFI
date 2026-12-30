@@ -982,7 +982,7 @@ Open cases, and residue that was explained but not changed, are listed at the en
   Function-boundary lookups (`ret`, `icall`, `plt`) keep scratch below `%rsp` and end in
   `jmp *-8(%rsp)`.
 - **Why:** at function boundaries the red zone and flags are dead; inside a function they
-  are not.
+  are not. (Assembly does pass flags across calls: RW-10.)
 - **Since M5b:** the routine is entered by a call from the site (paired). M5b first had the
   site run the original jump again into the target's overlay jmp; since format 6 there is
   no overlay, and every jump routine ends in `ret $128` to the translation of the target it
@@ -1090,6 +1090,54 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Test:** `test_whole_process::test_library_without_code` (a `-nostdlib` library with
   data only, read by a program run whole-process in deny mode).
 - **Commit:** 4c74ccc.
+
+### RW-10 Flags that cross a call or a return (dav1d, x264, x265, OpenSSL)
+- **Transfer:** direct and indirect calls, and returns, in hand-written assembly.
+- **Where:** Ubuntu 24.04's codec libraries, issue #35. The program computed something else and
+  said nothing:
+  - *libx265 3.5*, 0x43dc50, an AVX2 kernel: the carry flag is an **argument**. One caller does
+    `clc; call`, another `stc; call`, and the callee does `jb` some 60 instructions in. Preset
+    `ultrafast` gave another stream (`medium`, and `ultrafast` without AVX2, did not).
+  - *libx264 0.164*, 24 calls in the CABAC trellis (0x12cea5 `call 0x130470; je`): the helper
+    **answers** in ZF. Presets `fast`, `medium` (the default) and `slow` gave another stream, with
+    `--no-asm` too, which does not turn this code off.
+  - *libdav1d 1.4.1*, 8 calls in `save_tmvs` (0x137e9 `call *%rbp; jge`): a comparison from
+    **before** the call, which the called case leaves alone. Wrong motion vectors, so wrong
+    pictures, and in two of 35 decodes a crash. Before JT-22 and JT-23 AV1 stopped with a violation
+    earlier, which hid it.
+  - *libcrypto 3.0*, `__rsaz_512_mulx` (0x1150a0, RSA): starts with `mulx` and then `adc`, so its
+    callers must leave the carry clear. That held only because the call stub's own `subq` never
+    borrows in binCFI's layout.
+- **Symptom:** the call stub (`subq`), the indirect call's lookup and the return check (`cmp`)
+  each left flags of their own.
+- **Fix:** a module needs its flags kept if an instruction reads flags that nothing set since a
+  function's entry or since a call (`analysis/flags.py`). There (`__bincfi_keep_flags`) the call
+  stub's push writes none (`lea`, and the push sets the return address instead of the stub's
+  `subq`), the return check uses `not`, `lea` and `jrcxz`, which write none, and the indirect call's
+  lookup saves them with `lahf`/`seto`, as jumps do. Other modules get the same code as before:
+  keeping the flags everywhere made direct calls 9% slower, `std::function` calls 16% and virtual
+  calls 25% (scripts/retbench). A `push; ret` that is a jump keeps them everywhere, as other jumps do.
+- **Why:** whichever way flags cross, they end at a reader, and the reader sits in one of those two
+  places. So looking for readers finds every case, without knowing callers, callees or which
+  `ret` returns where; a module without a reader cannot notice. An instruction the scan does not
+  know counts as writing no flag, so a mistake costs time, not correctness. Left out: a word of data
+  in a position-dependent program that points into the middle of a function (gdb: the bytes of a
+  string), and cases of a switch, which jumps reach. Flags do not cross from one module to
+  another: glibc's lazy binding overwrites them in a call through the PLT, natively too.
+- **How common:** the four above. Of 220 other libraries of Ubuntu 24.04 (text of 20 kB to 1.2 MB) 5
+  keep the flags without need, because of a call that never returns before other code. So does git,
+  and libgnutls for a `pushf; popf` that throws them away (code for VIA processors). libc,
+  libstdc++, python3.12, perl, bash, glib, GTK 3, gdb and libavcodec have no reader and run the
+  same return check as before.
+- **Checked:** libdav1d, 7 streams (8 and 10 bit, 4:2:0, 4:2:2, 4:4:4, film grain, screen content)
+  at 5 processor levels (none, SSE2, SSSE3, SSE4.1, AVX2): 35 of 35 decodes give the original's
+  MD5, 14 without the fix. x264 (ultrafast, fast, medium, slow, 10 bit, `--no-asm`) and x265
+  (ultrafast, medium, ultrafast without AVX2): 9 of 9 streams identical, 3 without it.
+- **Not checked:** AVX-512 paths; no such processor here.
+- **Test:** `test_rewrite_shapes::test_calls_and_returns_keep_the_flags` (all 64 combinations, at the
+  callee's entry and after the return, five kinds of transfer),
+  `test_rewrite_shapes::test_assembly_that_reads_flags_after_a_call`, `tests/unit/test_flags.py`.
+- **Commit:** the commit "Calls and returns keep the flags where code reads them (RW-10)".
 
 ## Overlay
 

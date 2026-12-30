@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from bincfi.analysis.eh import EhInfo
 from bincfi.analysis.clobbers import CalleeEffects, Counts
+from bincfi.analysis.flags import flags_read_across
 from bincfi.analysis.jumptables import JumpTable, computed_calls, find_jump_tables, gap_table_targets
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.noreturn import noreturn_callees
@@ -40,6 +41,8 @@ class Analysis:
     kcfi_checks: list[int]  # clang kCFI check sites; such binaries are not supported
     jump_evidence: dict[int, JumpEvidence]  # per indirect jump (IJ, TAIL, JTAB): why it got its label
     counts: Counts = field(default_factory=Counts)  # work of the callee queries (scripts/rewrite_bench.py)
+    # Where flags come in from another function, and the instruction that reads them (RW-10)
+    flags_read: tuple[int, int] | None = None
 
 
 def _first_at_or_after(dis: Disassembly, addr: int) -> int:
@@ -87,8 +90,8 @@ def analyze(
     targets.add(dis, (s.value for s in exported if image.in_code(s.value)), TargetClass.ES)
     targets.add(dis, eh.landing_pads, TargetClass.EH)
     ck = reloc_ptrs | entry_points(image) | eh.personality_routines
-    if not image.is_position_independent:
-        ck |= scanned_code_pointers(image, dis)
+    scanned = scanned_code_pointers(image, dis) - ck if not image.is_position_independent else set()
+    ck |= scanned
     targets.add(dis, ck, TargetClass.CK)
 
     branches = classify_branches(image, dis)
@@ -102,6 +105,8 @@ def analyze(
     relative: dict = {}  # relative tables without a bound: a later pass may complete them (JT-22)
     done: set[int] = set()
     reachable: set[int] = set()
+    code_ptrs: set[int] = set()
+    entries: frozenset[int] = frozenset()
     # Everything inside an .eh_frame range is code (compilers emit no data inside
     # functions; measured: no gap byte falls inside an FDE). Treating it as reachable keeps
     # one missed jump table from hiding the code behind it.
@@ -143,5 +148,13 @@ def analyze(
     call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
     targets.add(dis, (i.end for i in call_sites), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)
+    # Where a call may enter code, for the flags that come with it. A word of data that looks like
+    # an address inside a function is no such place (gdb: bytes of a string), nor is a case of a
+    # switch (python3.12: one in a function's cold part): jumps keep the flags anyway.
+    called = {t for jt in tables if dis.at(jt.site).flow is Flow.CALL for t in jt.targets}
+    labels = (fde_code - {start for start, _ in frames}) | {t for jt in tables for t in jt.targets}
+    flags_read = flags_read_across(dis, reachable, (entries - ((scanned - code_ptrs) & labels)) | called, noreturn)
     evidence = label_jumps(dis, eh, branches, tables)
-    return Analysis(image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts)
+    return Analysis(
+        image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts, flags_read
+    )

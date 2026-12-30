@@ -67,6 +67,8 @@ class RewriteResult:
             f"  unwind tables: {self.fdes_translated} translated FDEs, {self.unwind_bytes} bytes"
             + (f"; {skipped} FDEs not translated (" + ", ".join(f"{k}: {v}" for k, v in sorted(self.fdes_skipped.items())) + ")" if skipped else "")
         )
+        if a.flags_read is not None:
+            lines.append(f"  calls and returns keep the flags: the code at {a.flags_read[1]:#x} reads them (cases.md RW-10)")
         if self.rseq_sections:
             lines.append(f"  rseq: {self.rseq_sections} critical sections, translated descriptors in the link page")
         if self.stray_signatures:
