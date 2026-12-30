@@ -650,6 +650,9 @@ Open cases, and residue that was explained but not changed, are listed at the en
   neighbours, as chance can hide it in a single table. A table counts from its base, also when a
   site reads from a later word (`movslq 0xc(%r9,%r11,4)`: another site reads the ones before).
   Another object between a label and its table is skipped (dav1d keeps constants there).
+  Entries are 4 bytes and count from the label, or 2 bytes and count from a label in the code
+  (`movzwl T-F(%r10,%r8,2),%r8d; add %r10,%r8`, F in %r10). Neighbours may differ in that: the
+  six 2-byte entries at 0x17d63e run on under 0x17d642, the label of a 4-byte table.
 - **Why:** an entry is an offset from its own table's base, so a word shared by two tables says
   itself whose it is. A word that is a target from both bases goes to both: choosing would leave
   a real case without its target. Such words are the cost: 57 of libdav1d's 757 new targets are
@@ -658,12 +661,71 @@ Open cases, and residue that was explained but not changed, are listed at the en
   index from 0, so a module where every table starts at its first word is left after one read
   per table. Nothing found by enumeration is removed.
 - **Checked** against the assembler's own labels, which Ubuntu's debug file of this build keeps
-  (`..@910.table`, `dav1d_put_8tap_avx2.w8`): every table with an offset label is complete; the
-  five left start at their label and need JT-23 and JT-24. libc, libstdc++, python3.12, perl,
-  libcrypto, GTK 3, glib, libavcodec, x264, libvpx, libaom, libswscale and libgcrypt are unchanged.
+  (`..@910.table`, `dav1d_put_8tap_avx2.w8`): with JT-23 and JT-24, none of the 837 cases of the
+  4-byte tables is missing. Of the 10,459 code labels 127 are not reached (2,854 before), all of
+  them the `.end` of an alignment, padding after a `ret`. The cost then is 80 of 1,348 new
+  targets that no label names.
+- **What left the tables:** 15 targets of libdav1d, the only ones among 50 modules. A 2-byte
+  entry was not known as one, so `F + entry` was read as code at a fixed stride of 1 (JT-9): F, F+1
+  and F+2, up to the first address that is no instruction. F is a function that starts with three
+  `push`es, so these allowed a jump past the first or the second.
 - **Test:** `tests/unit/test_adjacent.py` (chains, words that are targets of both, unnamed labels,
-  constants in between; compiled tables, separated ones and other kinds left alone).
-- **Commit:** the commit "Analysis: jump tables whose label lies inside the table before (JT-22)".
+  constants in between; compiled tables, separated ones and other kinds left alone; 2-byte
+  entries, neighbours of different sizes).
+- **Commit:** the commit "Analysis: jump tables whose label lies inside the table before (JT-22)";
+  2-byte entries: the commit of JT-23.
+
+### JT-23 Compact entries, two indices, and cases that are called (dav1d, x264, rav1e)
+- **Transfer:** a jump table's dispatch in hand-written assembly, by `jmp *%reg` or `call *%reg`,
+  analysis/jumptables.py `_small_entry`, `Walker._several_indices`, `computed_calls`.
+- **Where:** three shapes, counted by switching each off:
+  - *1- and 2-byte entries* that count from a code label: `lea F(%rip),%r11; …; movzwl
+    T-F(%r11,%r8,2),%r8d; add %r11,%r8; …; jmp *%r8` (dav1d 0x5e82e, a sub-pixel filter). Without
+    them dav1d lacks 547 targets, and 23,056 instructions reached only through those; librav1e,
+    which carries the same assembly, 318 targets. dav1d's `save_tmvs` has 1-byte entries (0x137e9:
+    `movzbl T-F(%r15,%rbp,2),%ebp; add %r15,%rbp`).
+  - *cases that are called and return*, `call *%rbp` in place of the `jmp`. dav1d: 17 dispatches,
+    51 targets. x264's CABAC trellis (0x13145a: `movslq (%rsi,%rdx,4),%rax; add %rsi,%rax; call
+    *%rax`): 27 dispatches, 38 targets.
+  - *two indices*: `lea T(%rip),%r10; lea (%r10,%r11,8),%r11; …; movslq 0x10(%r11,%r15,4),%rbx; add
+    %r10,%rbx` (dav1d 0x261ca). 9 dispatches, 36 targets.
+- **Symptom:** the target was in no class: `movzx` of a byte or a word was taken for an index, an
+  address with two unknowns had no table, and an indirect call was never looked at.
+- **Fix:** a load of 1 or 2 bytes into the register the target is made of is an entry when the
+  target is that register plus a base (every other such load is an index or a flag, as before). An
+  entry address with several indices gives a table that starts at its base, 4-byte entries only, the
+  constant within the 8 words of JT-22. An indirect call through a register that an `add` of two
+  registers made, within the 32 instructions before it, is resolved as a jump is; the site keeps its
+  label, and its cases become targets.
+- **Why:** each is the relative table of JT-1 with another load. A called case returns, so it is no
+  way into its caller, and no edge for the walk (JT-11). The table still has to be one: every entry
+  counts from the base and must lead to an instruction.
+- **Checked:** `compare_analysis.py` against the release before on 50 modules: libc, libstdc++,
+  python3.12, perl, gdb, GTK 3, glib, libcrypto, libavcodec, x265, libvpx, libaom, libswscale, gmp and
+  others are unchanged. In x264 each of its 38 live dispatches of this kind now has its table; three
+  more are in functions that nothing refers to.
+- **Test:** `tests/unit/test_assembly_tables.py`.
+- **Commit:** the commit "Analysis: the other tables of hand-written assembly (JT-23, JT-24)".
+
+### JT-24 A target computed long before its jump (dav1d)
+- **Transfer:** a jump table's dispatch, analysis/jumptables.py `LONG_PATH`, `Walker.cut`.
+- **Where:** libdav1d 1.4.1, 0x6435a and 0xc2a67: 8 targets, 388 instructions reached only through
+  them. None in x264, rav1e or the compiled modules looked at.
+- **Shape:** `lea T(%rip),%r8; …; movslq (%r8,%r9,4),%r9`, then 51 instructions that all cases
+  share, then `add %r8,%r9; jmp *%r9`. The base is 65 and 68 instructions before the jump.
+- **Symptom:** the walk ends 50 instructions back, with the target still `%r8 + %r9`. No table.
+- **Fix:** when no form has a table and a path ended at the window with the target a sum of
+  registers, the site is walked again with a window of 150.
+- **Why:** only a computed pointer is a sum of registers, so ordinary tail calls and virtual calls
+  are walked once, as before. With 150 for every site, libc, libstdc++, python3.12, perl, libcrypto
+  and GTK 3 give the same tables and targets as with 50, so the first window stays as it was.
+- **Not done:** dav1d also falls into labels whose address it takes, with the base set before them.
+  The walk still ends there (JT-10): in libdav1d and librav1e the dispatches behind such labels (11
+  and 9) read tables that other dispatches read too, so no target is missing; they keep the label
+  `ijmp`, which allows CALL and then RET targets.
+- **Test:** `tests/unit/test_assembly_tables.py` (distance, the window tried only for sums, nothing
+  taken from before a label).
+- **Commit:** as JT-23.
 
 ## Targets
 

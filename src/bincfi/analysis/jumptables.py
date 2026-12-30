@@ -20,6 +20,7 @@ another referenced address begins (the next table).
 from __future__ import annotations
 
 import bisect
+import math
 from collections.abc import Set
 from dataclasses import dataclass, field, replace
 
@@ -33,6 +34,7 @@ from bincfi.elf import constants as C
 
 MASK = (1 << 64) - 1
 MAX_PATH = 50  # instructions per backward path (the paper's window)
+LONG_PATH = 150  # the same for a target that is a sum the first window could not take apart (JT-24)
 MAX_STEPS = 4000  # total backward steps per jump site
 CONST_SEARCH = 2000  # backward steps when looking up a register's constant value long-range
 MAX_ENTRIES = 4096
@@ -41,6 +43,7 @@ MAX_BLOCKS = 256  # entries for the CE2 + s*Ind form
 FLAG_NEUTRAL = frozenset({"mov", "movzx", "movsx", "movsxd", "movabs", "lea", "nop", "endbr64"})
 FLAG_NEUTRAL_GAP = 4
 BOUND_SEARCH = 16  # instructions to keep walking back for a bound once a form resolves
+CALL_SEARCH = 32  # instructions between the sum that makes a call's target and the call (JT-23)
 SPILL_SEARCH = 16  # instructions to walk back from a reload to its store (JT-20)
 
 EPILOGUE = frozenset({"pop", "add", "lea", "leave", "endbr64"})  # between a callee-saved restore and its return
@@ -266,6 +269,19 @@ def _dest_value(insn: Insn, dest: str) -> Lin | None:
     return None
 
 
+def _small_entry(insn: Insn, dest: str, expr: Lin) -> Lin | None:
+    """A 1- or 2-byte entry loaded into `dest` (`movzbl T(%r15,%rbp,2),%ebp`), when the target is
+    `dest` plus a base: a compact relative table (docs/cases.md JT-23). Any other load of that
+    size is an index or a flag."""
+    if insn.mnemonic not in ("movzx", "movsx") or insn.mem is None or insn.mem.size not in (1, 2):
+        return None
+    others = [k for v, k in expr.terms if v != dest]
+    if expr.mem is not None or dict(expr.terms).get(dest) != 1 or not (others == [1] or (not others and expr.const)):
+        return None
+    addr = _mem_lin(insn)
+    return Lin(0, frozenset(), Mem(addr, insn.mem.size, insn.mnemonic == "movsx")) if addr is not None else None
+
+
 # -- the backward walk -------------------------------------------------------------------
 
 
@@ -274,7 +290,7 @@ class Form:
     base: int  # CE2
     table: int | None  # CE1 (None for CE2 + s*Ind and for constants)
     scale: int  # s
-    size: int  # entry size (4 or 8); 0 without a table
+    size: int  # entry size (1, 2, 4 or 8); 0 without a table
     signed: bool
     indexed: bool
     bound: int | None  # number of valid index values, from a cmp/ja check
@@ -336,6 +352,9 @@ class Walker:
     # The last resolve() followed every path to a form, and each had a bound: what it found is
     # all the jump can do.
     whole: bool = field(default=False, init=False)
+    # The last resolve() left a path at the end of its window with the target still a sum of
+    # registers, base + entry: a computed code pointer, whose parts are set further back.
+    cut: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         insns = self.dis.insns
@@ -428,9 +447,20 @@ class Walker:
             return Form(e.const, None, 0, 0, False, False, None)
         a = e.mem.addr
         if len(a.terms) > 1:
-            return None
+            return self._several_indices(e)
         s = next(iter(a.terms))[1] if a.terms else 0
         return Form(e.const, a.const, s, e.mem.size, e.mem.signed, bool(a.terms), st.bound)
+
+    @staticmethod
+    def _several_indices(e: Lin) -> Form | None:
+        """base + signext(mem32[base + small + 4*i + 8*j]): a relative table read through more
+        than one index (docs/cases.md JT-23). Its entries count from the base, as every site reads
+        a part of its own (`small`), and no single check bounds them."""
+        a, step = e.mem.addr, math.gcd(*(k for _, k in e.mem.addr.terms))
+        near = 0 <= a.const - e.const <= adjacent.MAX_LEAD * 4
+        if e.const == 0 or e.mem.size != 4 or not e.mem.signed or step % 4 or not near:
+            return None
+        return Form(e.const, e.const, 4, 4, True, True, None)
 
     def _bound_check(self, jcc: Insn, pos: int) -> tuple[str, int] | None:
         """(operand, number of valid index values) for a `cmp $n, op` / unsigned jcc pair.
@@ -559,7 +589,7 @@ class Walker:
             widened = d in sext
             sext -= {d}
             if d in live:
-                value = _dest_value(insn, d)
+                value = _dest_value(insn, d) or _small_entry(insn, d, expr)
                 coeff = dict(expr.terms).get(d)
                 if expr.mem is None and coeff not in (None, 1, -1) and (value is None or value.mem is not None):
                     # code base + scale * d with d loaded from memory or computed in a way
@@ -611,7 +641,8 @@ class Walker:
         """The constant that `reg` holds just before instruction `pos`, looked up far back
         (a table base loaded once before a loop, e.g. getopt dispatch in main). Every
         definition found on any backward path must be the same RIP-relative `lea` or
-        immediate `mov`; any other definition, or a call that may write `reg`, gives None. Paths that reach the function entry without a definition are ignored."""
+        immediate `mov`; any other definition, or a call that may write `reg`, gives None. Paths
+        that reach the function entry without a definition are ignored."""
         values: set[int] = set()
         seen: set[int] = set()
         work = [pos]
@@ -728,7 +759,7 @@ class Walker:
                     expr = new
         return expr
 
-    def resolve(self, jmp: Insn) -> list[Form]:
+    def resolve(self, jmp: Insn, window: int = MAX_PATH) -> list[Form]:
         if jmp.mem is not None:
             addr = _mem_lin(jmp)
             if addr is None:
@@ -746,7 +777,7 @@ class Walker:
         found: dict[Form, int | None] = {}  # form without bound -> best bound seen
 
         self.calls.begin_site()
-        self.whole = True
+        self.whole, self.cut = True, False
 
         def record(form: Form, bound: int | None) -> None:
             self.whole &= bound is not None
@@ -758,13 +789,16 @@ class Walker:
         steps = 0
         while stack and steps < MAX_STEPS:
             st = stack.pop()
-            preds = self._predecessors(st.pos) if st.depth < MAX_PATH else []
+            preds = self._predecessors(st.pos) if st.depth < window else []
+            if st.depth >= window and st.expr.mem is None and len(st.expr.vars() - st.unknowns) > 1:
+                self.cut = True
             if st.pending is None:
                 if not preds:
                     st.expr = self._constant_bases(st)
                 form = self._form(st, at_end=not preds)
                 if form is not None:
-                    if form.bound is not None or not st.aliases or not form.indexed:
+                    several = st.expr.mem is not None and len(st.expr.mem.addr.terms) > 1
+                    if form.bound is not None or not st.aliases or not form.indexed or several:
                         record(form, form.bound)
                         continue
                     st.pending, st.search_left = form, BOUND_SEARCH
@@ -882,15 +916,15 @@ def enumerate_form(
     return out
 
 
-def _entry(image: ElfImage, dis: Disassembly, base: int, word: int) -> int | None:
-    """The instruction a 4-byte entry at `word`, relative to `base`, leads to."""
-    v = _read(image, word, 4, signed=True)
+def _entry(image: ElfImage, dis: Disassembly, base: int, word: int, size: int) -> int | None:
+    """The instruction that the entry of `size` bytes at `word`, relative to `base`, leads to."""
+    v = _read(image, word, size, signed=size == 4)
     t = (base + v) & MASK if v is not None else None
     return t if t is not None and image.in_code(t) and dis.is_boundary(t) else None
 
 
 def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
-    if size not in (4, 8) or not image.is_mapped(addr) or not image.is_mapped(addr + size - 1):
+    if size not in (1, 2, 4, 8) or not image.is_mapped(addr) or not image.is_mapped(addr + size - 1):
         return None
     if size == 8 and image.relocation_at(addr) is not None:
         return image.pointer_at(addr)  # RELA tables hold zeros in the file
@@ -900,14 +934,37 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
     return raw & MASK
 
 
+def computed_calls(dis: Disassembly) -> list[Insn]:
+    """The indirect calls whose target is a sum made before them (`movslq (%r11,%r14,4),%rbx; add
+    %r10,%rbx; call *%rbx`): dispatches through a relative table whose cases return
+    (docs/cases.md JT-23). An ordinary call through a pointer loads or copies it. The code before
+    the call is searched as it lies; whether there is a table, the walk decides."""
+    out = []
+    insns = dis.insns
+    for k, insn in enumerate(insns):
+        if insn.flow is not Flow.CALL or not insn.indirect or insn.mem is not None or len(insn.reg_ops) != 1:
+            continue
+        reg = reg64(insn.reg_ops[0])
+        for j in range(k - 1, max(k - 1 - CALL_SEARCH, -1), -1):
+            prev = insns[j]
+            if prev.end != insns[j + 1].addr or prev.flow in (Flow.JMP, Flow.RET, Flow.HALT):
+                break
+            if _dest(prev) == reg or reg in implicit_writes(prev):
+                if prev.mnemonic == "add" and len(prev.reg_ops) == 2 and prev.mem is None:
+                    out.append(insn)
+                break
+    return out
+
+
 def find_jump_tables(
     image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
     noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (), calls: CalleeEffects | None = None,
     relative: dict[tuple[int, Form], JumpTable | None] | None = None,
 ) -> list[JumpTable]:
-    """The tables of `sites`, and of earlier sites that a new table completes. `relative`: every
-    relative table without a bound seen so far (site and form -> its table, None while it has no
-    target), kept by the caller from call to call: tables in it may gain targets (JT-22)."""
+    """The tables of `sites` (jumps, and calls: `computed_calls`), and of earlier sites that a new
+    table completes. `relative`: every relative table without a bound seen so far (site and form ->
+    its table, None while it has no target), kept by the caller from call to call: tables in it may
+    gain targets (JT-22)."""
     relative = {} if relative is None else relative
     walker = Walker(image, dis, entries, noreturn, tuple(frames), calls=calls)
     # Where an unbounded table ends: the next address code names, but an indexed load's only
@@ -930,7 +987,10 @@ def find_jump_tables(
         left, new = [], []
         resolved = []
         for jmp in pending:
-            forms = [f for f in walker.resolve(jmp) if not (sections and f.table is not None and not any(lo <= f.table < hi for lo, hi in sections))]
+            forms = walker.resolve(jmp)
+            if walker.cut and all(f.table is None for f in forms):
+                forms = walker.resolve(jmp, LONG_PATH)  # JT-24
+            forms = [f for f in forms if not (sections and f.table is not None and not any(lo <= f.table < hi for lo, hi in sections))]
             resolved.append((jmp, forms, walker.whole and not later, walker.calls.waiting))
             starts |= {f.table for f in forms if f.table is not None}
         stops = sorted(refs | (loads & starts))
@@ -941,7 +1001,7 @@ def find_jump_tables(
                 table = JumpTable(jmp.addr, form, targets, through_tables=later) if targets else None
                 if table is not None:
                     found.append(table)
-                if adjacent.takes_part(form):
+                if adjacent.table_of(form) is not None:
                     relative[jmp.addr, form] = table
             new += found
             if not found:
@@ -951,10 +1011,10 @@ def find_jump_tables(
             elif whole and all(len(t.targets) == t.form.bound for t in found) and len(found) == len(forms):
                 walker.calls.establish(jmp.addr, (t for table in found for t in table.targets))
         # Tables whose label lies inside the one before them (JT-22): both get their missing words.
-        shared = adjacent.recover((form for _, form in relative), stops, lambda base, word: _entry(image, dis, base, word))
+        shared = adjacent.recover((form for _, form in relative), stops, lambda base, word, size: _entry(image, dis, base, word, size))
         grown = []
         for (site, form), table in relative.items():
-            more = shared.get(form.base, [])
+            more = shared.get(adjacent.table_of(form), [])
             if table is None and more:
                 relative[site, form] = table = JumpTable(site, form, more, through_tables=later)
                 new.append(table)
@@ -965,7 +1025,8 @@ def find_jump_tables(
             break
         out += new
         for site, targets in [*((table.site, table.targets) for table in new), *grown]:
-            walker.add_table_edges(site, targets)
+            if dis.at(site).flow is Flow.JMP:  # a called case returns: it is no way back into its caller
+                walker.add_table_edges(site, targets)
         have = {table.site for table in new}
         walker.calls.blocked -= have
         pending, later = [jmp for jmp in left if jmp.addr not in have], True

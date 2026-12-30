@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from bincfi.analysis.eh import EhInfo
 from bincfi.analysis.clobbers import CalleeEffects, Counts
-from bincfi.analysis.jumptables import JumpTable, find_jump_tables, gap_table_targets
+from bincfi.analysis.jumptables import JumpTable, computed_calls, find_jump_tables, gap_table_targets
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.noreturn import noreturn_callees
 from bincfi.analysis.targets import (
@@ -93,6 +93,7 @@ def analyze(
 
     branches = classify_branches(image, dis)
     ij_sites = [i for i in dis if branches.get(i.addr) is BranchKind.IJ]
+    table_sites = sorted([*ij_sites, *computed_calls(dis)], key=lambda i: i.addr)
     tell(0.91)
 
     call_targets = {i.target for i in dis if i.flow is Flow.CALL and i.target is not None}
@@ -122,7 +123,7 @@ def analyze(
         code_ptrs, data_ptrs = instruction_code_pointers(image, dis, reachable)
         targets.add(dis, code_ptrs, TargetClass.CK)
         targets.data_refs |= data_ptrs
-        todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
+        todo = [i for i in table_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
         entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
         new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls, relative)

@@ -48,7 +48,7 @@ tests/pairing/   the pairing tracer (opt-in --pairing): tracer.c single-steps re
 tests/apps/      the functionality app suite (opt-in --apps; --wait: from an empty store through bincfid): bash, perl, python3, vim, git, curl, lynx, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
-                 compare_analysis.py (working tree vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64);
+                 compare_analysis.py (working tree vs a revision), rewrite_bench.py (time and memory of rewriting vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64);
                  cross_version.py (copies of two revisions under each other's loader and mixed: docs/abi.md);
                  retbench/ (run.py: C++ microbenchmarks and a python loop, original vs whole process, optionally against a revision);
                  M5e: roots.py (distribution roots: fetch, run binCFI and its tests inside), anchor_report.py (M5d's glibc/libgcc anchors)
@@ -69,7 +69,9 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Concern | Where |
 |---|---|
 | Analysis entry; targets by class | analysis/module.py `analyze`; analysis/targets.py `TargetClass`, `classify_branches`, `label_jumps`, `*_code_pointers` |
-| Jump tables (backward walk, spill slots JT-20, function constants JT-18) | analysis/jumptables.py `Walker._step`, `Walker._function_constant`, `Walker._frame_escapes`, `find_jump_tables`, `enumerate_form` |
+| Jump tables (backward walk, spill slots JT-20, function constants JT-18, assembly's tables JT-23, JT-24) | analysis/jumptables.py `Walker._step`, `Walker._function_constant`, `Walker._frame_escapes`, `find_jump_tables`, `enumerate_form` |
+| Jump tables: registers a direct call leaves alone (JT-21) | analysis/clobbers.py `CalleeEffects.preserved_by_callee`; analysis/registers.py `implicit_writes` (what an instruction writes besides its operands) |
+| Jump tables that share words with their neighbours (JT-22) | analysis/adjacent.py `recover`, `table_of` |
 | M5d anchors (setjmp/longjmp, contexts, eh_return) | analysis/anchors.py `find_anchors` |
 | Rewrite pipeline | rewrite/rewriter.py `rewrite` → rewrite/emit.py `Emitter.emit` (RET/CALL tables' keys, header, `_abi_line`) → rewrite/mtt.py `build_table` |
 | Header layout and format | rewrite/emit.py module docstring; src/bincfi/abi.py (`FORMAT`, fields, `cflags`, `made_by`); reader: rewrite/sites.py `RewrittenModule` |
@@ -151,6 +153,7 @@ uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loade
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 uv run scripts/target_stats.py FILE... [--json OUT]       # targets by class, table sizes, ES-only share, IFUNC (resolvers outside CALL must be 0), sites by label
 uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against a revision; exit 1 if a table lost a target
+uv run scripts/rewrite_bench.py --base origin/main FILE...  # rewriting time and memory against a revision, alternating; exit 1 if a module is more than 5% slower
 uv run scripts/cross_version.py --base origin/main      # copies of two revisions under each other's loader and mixed (docs/abi.md); ~30 s
 uv run scripts/fde_truth.py FILE...                      # boundaries/RAs vs FDE+dynsym truth, for modules without debug symbols
 uv run scripts/scan_system.py /usr/bin /usr/lib/x86_64-linux-gnu [--limit N]   # analysis failures, unlabelled jumps, misaligned candidates

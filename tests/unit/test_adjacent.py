@@ -20,7 +20,7 @@ def form(base: int, table: int | None = None, bound: int | None = None, scale: i
 def words(layout: dict[int, set[int]]):
     """`target` for adjacent.recover: layout maps a word's address to the bases it is a target
     from; the target is named after both."""
-    return lambda base, word: base * 1000 + word if base in layout.get(word, ()) else None
+    return lambda base, word, size: base * 1000 + word if base in layout.get(word, ()) else None
 
 
 A, B, C = 100, 116, 132
@@ -35,7 +35,7 @@ FULL = {A: [108, 112, 116, 120], B: [124, 128, 132, 136], C: [140, 144, 148, 152
 def recover(layout, forms, stops):
     """Base -> the words that gave its targets."""
     got = adjacent.recover(forms, sorted(stops), words(layout))
-    return {base: [t - base * 1000 for t in ts] for base, ts in got.items()}
+    return {base: [t - base * 1000 for t in ts] for (_, base, _), ts in got.items()}
 
 
 def test_every_table_of_a_chain_is_complete():
@@ -84,6 +84,33 @@ def test_entries_before_the_first_one_a_site_reads():
     """Another site reads the word at 124: a table's entries count from its base."""
     layout = {**CHAIN, 116: {A}, 120: {A}, 124: {B}, 128: {B}}
     assert recover(layout, [form(A), form(B, table=128)], [A, B, 144])[B] == [124, 128, 132, 136]
+
+
+def code_form(table: int, base: int) -> Form:
+    """A table of 2-byte entries that count from the code label `base`."""
+    return Form(base, table, 2, 2, False, True, None)
+
+
+def test_two_byte_entries_from_code_labels():
+    """Three tables of three entries, each label one word before its table; two of them count
+    from the same code label, so their shared words are targets of both."""
+    x, y = 1000, 2000
+    layout = {100: set(), 102: {x}, 104: {x}, 106: {x}, 108: {x}, 110: {x}, 112: {x}, 114: {y}, 116: {y}, 118: {y}, 120: set()}
+    forms = [code_form(100, x), code_form(106, x), code_form(112, y)]
+    got = adjacent.recover(forms, [100, 106, 112, 130], words(layout))
+    assert {(label, base): [t - base * 1000 for t in ts] for (label, base, _), ts in got.items()} == {
+        (100, x): [102, 104, 106, 108, 110, 112], (106, x): [106, 108, 110, 112], (112, y): [114, 116, 118],
+    }
+
+
+def test_neighbours_with_entries_of_different_sizes():
+    """dav1d's 0x17d63a: a table of 2-byte entries runs on into the two leading words (four of
+    its own) of a table of 4-byte ones, whose label the code names."""
+    x, t = 1000, 0x642
+    layout = {**{w: {x} for w in range(0x63A, 0x64A, 2)}, **{w: {t} for w in range(0x64A, 0x662, 4)}, 0x662: set()}
+    got = adjacent.recover([code_form(0x63A, x), form(t)], [0x63A, t, 0x700], words(layout))
+    assert [w - x * 1000 for w in got[0x63A, x, 2]] == list(range(0x63A, 0x64A, 2))
+    assert [w - t * 1000 for w in got[t, t, 4]] == list(range(0x64A, 0x662, 4))
 
 
 @pytest.mark.parametrize(

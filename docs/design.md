@@ -293,7 +293,7 @@ Every native entry the kernel or code binCFI does not rewrite could make is hand
    - **EH:** landing pads (`analysis/eh.py`).
    - **ES:** `.dynsym`.
    - **CK:** relocations, non-PIE data scans and immediates, RIP-relative `lea`s.
-   - **CC:** PIE jump tables with 32-bit relative entries and non-PIE tables with absolute entries, bounded by the `cmp/ja` check.
+   - **CC:** PIE jump tables with 32-bit relative entries and non-PIE tables with absolute entries, bounded by the `cmp/ja` check. Since M7 also the tables of hand-written assembly: entries of 1 and 2 bytes, labels that lie inside the table before them, cases that are called; and bases kept in caller-saved registers across direct calls (cases.md JT-21 to JT-24).
    - **PLT class:** for the ld.so resolver jumps.
 4. `bincfi analyze <elf>` outputs JSON, which tests compare against the ground truth.
 
