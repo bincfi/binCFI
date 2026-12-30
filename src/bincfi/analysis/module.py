@@ -98,6 +98,7 @@ def analyze(
     call_targets = {i.target for i in dis if i.flow is Flow.CALL and i.target is not None}
     # New code pointers make more code reachable, which may hold more `lea`s and tables.
     tables: list[JumpTable] = []
+    relative: dict = {}  # relative tables without a bound: a later pass may complete them (JT-22)
     done: set[int] = set()
     reachable: set[int] = set()
     # Everything inside an .eh_frame range is code (compilers emit no data inside
@@ -124,11 +125,11 @@ def analyze(
         todo = [i for i in ij_sites if i.addr in reachable and i.addr not in done]
         done.update(i.addr for i in todo)
         entries = frozenset(call_targets | targets.of_class(TargetClass.ES | TargetClass.CK))
-        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls)
+        new_tables = find_jump_tables(image, dis, todo, entries, noreturn, frames, calls, relative)
         tables += new_tables
         done -= calls.blocked - {jt.site for jt in new_tables}  # a callee's table may still be found (JT-21)
         calls.blocked.clear()
-        targets.add(dis, (t for jt in new_tables for t in jt.targets), TargetClass.CC)
+        targets.add(dis, (t for jt in (*new_tables, *filter(None, relative.values())) for t in jt.targets), TargetClass.CC)
 
     tell(0.96)
     if not extra_anchors:

@@ -23,6 +23,7 @@ import bisect
 from collections.abc import Set
 from dataclasses import dataclass, field, replace
 
+from bincfi.analysis import adjacent
 from bincfi.analysis.clobbers import CalleeEffects, Effect
 from bincfi.analysis.noreturn import callee_key
 from bincfi.analysis.registers import CALLEE_SAVED, GPR, STRING_WRITES, implicit_writes, reg64
@@ -881,6 +882,13 @@ def enumerate_form(
     return out
 
 
+def _entry(image: ElfImage, dis: Disassembly, base: int, word: int) -> int | None:
+    """The instruction a 4-byte entry at `word`, relative to `base`, leads to."""
+    v = _read(image, word, 4, signed=True)
+    t = (base + v) & MASK if v is not None else None
+    return t if t is not None and image.in_code(t) and dis.is_boundary(t) else None
+
+
 def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
     if size not in (4, 8) or not image.is_mapped(addr) or not image.is_mapped(addr + size - 1):
         return None
@@ -895,7 +903,12 @@ def _read(image: ElfImage, addr: int, size: int, signed: bool) -> int | None:
 def find_jump_tables(
     image: ElfImage, dis: Disassembly, sites: list[Insn], entries: frozenset[int] = frozenset(),
     noreturn: frozenset[int] = frozenset(), frames: tuple[tuple[int, int], ...] = (), calls: CalleeEffects | None = None,
+    relative: dict[tuple[int, Form], JumpTable | None] | None = None,
 ) -> list[JumpTable]:
+    """The tables of `sites`, and of earlier sites that a new table completes. `relative`: every
+    relative table without a bound seen so far (site and form -> its table, None while it has no
+    target), kept by the caller from call to call: tables in it may gain targets (JT-22)."""
+    relative = {} if relative is None else relative
     walker = Walker(image, dis, entries, noreturn, tuple(frames), calls=calls)
     # Where an unbounded table ends: the next address code names, but an indexed load's only
     # where a resolved table starts there (clang -O0 loads the entry first: `mov
@@ -925,8 +938,11 @@ def find_jump_tables(
             found = []
             for form in forms:
                 targets = enumerate_form(image, dis, form, stops)
-                if targets:
-                    found.append(JumpTable(jmp.addr, form, targets, through_tables=later))
+                table = JumpTable(jmp.addr, form, targets, through_tables=later) if targets else None
+                if table is not None:
+                    found.append(table)
+                if adjacent.takes_part(form):
+                    relative[jmp.addr, form] = table
             new += found
             if not found:
                 left.append(jmp)
@@ -934,12 +950,25 @@ def find_jump_tables(
                     walker.calls.blocked.add(jmp.addr)
             elif whole and all(len(t.targets) == t.form.bound for t in found) and len(found) == len(forms):
                 walker.calls.establish(jmp.addr, (t for table in found for t in table.targets))
-        if not new:
+        # Tables whose label lies inside the one before them (JT-22): both get their missing words.
+        shared = adjacent.recover((form for _, form in relative), stops, lambda base, word: _entry(image, dis, base, word))
+        grown = []
+        for (site, form), table in relative.items():
+            more = shared.get(form.base, [])
+            if table is None and more:
+                relative[site, form] = table = JumpTable(site, form, more, through_tables=later)
+                new.append(table)
+            elif more := sorted(set(more) - set(table.targets if table else ())):
+                table.targets += more
+                grown.append((site, more))
+        if not new and not grown:
             break
         out += new
-        for table in new:
-            walker.add_table_edges(table.site, table.targets)
-        pending, later = left, True
+        for site, targets in [*((table.site, table.targets) for table in new), *grown]:
+            walker.add_table_edges(site, targets)
+        have = {table.site for table in new}
+        walker.calls.blocked -= have
+        pending, later = [jmp for jmp in left if jmp.addr not in have], True
     return sorted(out, key=lambda table: table.site)
 
 

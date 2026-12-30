@@ -625,6 +625,46 @@ Open cases, and residue that was explained but not changed, are listed at the en
   of single instructions), corpus `ipa_ra` (the rewritten gcc-pie-O2 build stopped before the fix).
 - **Commit:** the commit "Analysis: registers a direct call leaves alone (JT-21)".
 
+### JT-22 A table whose label lies inside the table before it (dav1d)
+- **Transfer:** a jump table's dispatch in hand-written assembly (`lea B(%rip),%rdx; tzcnt
+  %r8d,%r8d; movslq (%rdx,%r8,4),%r8; add %rdx,%r8; jmp *%r8`), analysis/adjacent.py, called by
+  analysis/jumptables.py `find_jump_tables`.
+- **Where:** libdav1d 1.4.1 (Ubuntu 24.04's AV1 decoder; issue #35): 132 of the 153 tables of its
+  SSSE3, AVX2 and AVX-512 code were incomplete. FFmpeg stopped at the first AV1 frame ("CFI
+  violation: ijmp" at 0x6ec6c).
+- **Shape:** the index is `tzcnt` of a block width of 4 or more, so it is never 0 or 1, and the
+  source offsets the label back by those two words (`%define t (%%table - 2*4)`). The tables
+  stand one after the other, so a label lies on the last two entries of the table before it. The
+  words at 0x17d02c and 0x17d030 are entries 0 and 1 of the table that 0x6ec6c loads, and lead
+  nowhere from there; from 0x17d010, the base of the table before, they are its last two cases.
+- **Symptom:** two, from one cause. The second table failed at its first word. The first ended at
+  the second's label, which the code names and which therefore looked like the next object: it
+  lost two cases, and as it had a table nothing reported it. Where a borrowed word is an
+  instruction by chance (about one in four), the second table "ended" after it with one wrong
+  target and none of its own. 702 of the 837 cases were in no target class.
+- **Fix:** relative tables without a bound check are looked at together. When a table's words run
+  on into the leading words of the next one (at most 8, a `tzcnt` of 128), and the next one's own
+  entries follow, the first table keeps those words and the second starts after them. One table of
+  the chain must provably start late: its first word is no target of its own, or one that is a
+  target only by chance is followed by one that is not. From there it carries over to the
+  neighbours, as chance can hide it in a single table. A table counts from its base, also when a
+  site reads from a later word (`movslq 0xc(%r9,%r11,4)`: another site reads the ones before).
+  Another object between a label and its table is skipped (dav1d keeps constants there).
+- **Why:** an entry is an offset from its own table's base, so a word shared by two tables says
+  itself whose it is. A word that is a target from both bases goes to both: choosing would leave
+  a real case without its target. Such words are the cost: 57 of libdav1d's 757 new targets are
+  not cases but other instructions of the same code (36 were there before, for the same reason).
+  In return 107 jumps are now labelled jump tables and check the CALL table only. Compilers
+  index from 0, so a module where every table starts at its first word is left after one read
+  per table. Nothing found by enumeration is removed.
+- **Checked** against the assembler's own labels, which Ubuntu's debug file of this build keeps
+  (`..@910.table`, `dav1d_put_8tap_avx2.w8`): every table with an offset label is complete; the
+  five left start at their label and need JT-23 and JT-24. libc, libstdc++, python3.12, perl,
+  libcrypto, GTK 3, glib, libavcodec, x264, libvpx, libaom, libswscale and libgcrypt are unchanged.
+- **Test:** `tests/unit/test_adjacent.py` (chains, words that are targets of both, unnamed labels,
+  constants in between; compiled tables, separated ones and other kinds left alone).
+- **Commit:** the commit "Analysis: jump tables whose label lies inside the table before (JT-22)".
+
 ## Targets
 
 ### TGT-1 Pointer to data inside code (corpus `datatext`)
