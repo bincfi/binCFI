@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# The system bincfid's socket. Written by `bincfi daemon enable --system`.
+# Every user may ask. To serve one group only, `systemctl edit bincfid.socket`:
+#   [Socket]
+#   SocketMode=0660
+#   SocketGroup=GROUP
+[Unit]
+Description=binCFI rewriting service socket for every user (wait mode)
+Documentation=https://bincfi.dev/usage/
+
+[Socket]
+ListenSequentialPacket=/run/bincfi/bincfid.sock
+SocketMode=0666
+DirectoryMode=0755
+Backlog=1024
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

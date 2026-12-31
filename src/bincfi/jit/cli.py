@@ -14,7 +14,7 @@ from bincfi.progress import Progress
 
 
 def add_parser(sub) -> None:
-    from bincfi.cli import store_root
+    from bincfi.cli import add_system_option, store_root
 
     p = sub.add_parser(
         "jit",
@@ -24,6 +24,7 @@ def add_parser(sub) -> None:
     p.add_argument("program", nargs="?", help="a dynamically linked program (path, or name in PATH)")
     p.add_argument("engines", nargs="*", help="engines (default for enable: those the program loads; for disable: all)")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.set_defaults(func=lambda args: cmd_jit(args, store_root(args)))
 
 
@@ -105,7 +106,7 @@ def _redo_engine_copies(root: Path, program: Path, engines: list[str]) -> list[s
 
 def cmd_jit(args: argparse.Namespace, root: Path) -> int:
     from bincfi import store
-    from bincfi.cli import program_path
+    from bincfi.cli import program_path, system_store_ready
     from bincfi.elf import ElfImage, UnsupportedBinary
 
     if args.action == "status":
@@ -114,6 +115,8 @@ def cmd_jit(args: argparse.Namespace, root: Path) -> int:
         print("bincfi: name the program", file=sys.stderr)
         return 2
     program = program_path(args.program)
+    if not system_store_ready(root, [program]):
+        return 2
     try:
         image = ElfImage.from_path(program)
         if image.interp is None:

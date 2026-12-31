@@ -47,7 +47,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from bincfi import abi
+from bincfi import abi, system
 from bincfi.elf import ElfImage
 
 FORMAT_DIR = f"f{abi.FORMAT}"  # copies of another header format are never looked up (abi.py)
@@ -62,9 +62,9 @@ LOG = "bincfid.log"
 
 
 def default_root() -> Path:
-    """The store root, chosen the way the loader chooses it."""
+    """The store root, chosen the way the loader chooses it (the system store: its shared tree)."""
     if os.environ.get("BINCFI_STORE"):
-        return Path(os.environ["BINCFI_STORE"])
+        return system.resolve(os.environ["BINCFI_STORE"])
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg and xdg.startswith("/"):
         return Path(xdg) / "bincfi" / "store"
@@ -158,11 +158,13 @@ def put(
     the caller holds it already, as a bincfid job does from its start). A copy another writer
     published while this one waited for the lock is taken as it is if it is current. The new
     copy is verified before it is renamed into place (`verify_copy`), and `meta` records it."""
-    from bincfi.deploy import LOADER, interpreter_for
     from bincfi.jit import optin
-    from bincfi.rewrite.rewriter import rewrite
 
     t0 = time.monotonic()
+    if system.is_shared(root):  # a copy every user runs: only of a file nobody but root can change
+        if data is not None:
+            raise ValueError("the shared system store takes files, not bytes")
+        system.require_shareable(original)
     if data is None:
         data = Path(original).read_bytes()
         if mode is None:
@@ -179,21 +181,33 @@ def put(
             record_meta(root, bid, original, data)  # another writer made it meanwhile
             return dst
         relaxed = set(rewrite_options.pop("relax", ())) | set(read_overrides(root, bid))
-        interp = interpreter_for(image, loader if loader is not None else LOADER)
         word = optin.word(root, bid)
 
         def produce(tmp):
-            rewrite(original, tmp, relax=relaxed, interp=interp, data=data, mode=mode, **rewrite_options)
-            if word:  # the program's JIT opt-in (jit/optin.py)
-                with open(tmp, "r+b") as f:
-                    out = bytearray(f.read())
-                    f.seek(0)
-                    f.write(optin.with_word(out, word, str(original)))
+            write_copy(tmp, original, data, mode, relaxed, word, loader, image=image, **rewrite_options)
 
         atomic(dst, produce, check=lambda tmp: verify_copy(tmp, bid), sync=True)
         forget_failure(root, bid)
         record_meta(root, bid, original, data, copy=dst, seconds=time.monotonic() - t0)
     return dst
+
+
+def write_copy(out, original, data: bytes, mode: int, relax: set[int], word: int, loader=None, image=None,
+               **rewrite_options) -> None:
+    """Rewrite `data`, the bytes of `original`, into the file `out`: what `put` publishes, with
+    the store's overrides (`relax`) and the program's JIT opt-in (`word`) applied. It touches no
+    store: the system bincfid runs it as the requesting user (daemon/system.py)."""
+    from bincfi.deploy import LOADER, interpreter_for
+    from bincfi.jit import optin
+    from bincfi.rewrite.rewriter import rewrite
+
+    interp = interpreter_for(image or ElfImage(data, original), loader if loader is not None else LOADER)
+    rewrite(original, out, relax=relax, interp=interp, data=data, mode=mode, **rewrite_options)
+    if word:  # the program's JIT opt-in (jit/optin.py)
+        with open(out, "r+b") as f:
+            text = bytearray(f.read())
+            f.seek(0)
+            f.write(optin.with_word(text, word, str(original)))
 
 
 def _identity(path: Path) -> tuple[int, int, int] | None:

@@ -21,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 
+from bincfi import system
 from bincfi.progress import Progress, duration
 
 UNITS = ("bincfid.socket", "bincfid.service")
@@ -28,17 +29,18 @@ START_PATIENCE = 20.0
 
 
 def add_parser(sub) -> None:
-    from bincfi.cli import store_root
+    from bincfi.cli import add_system_option, store_root
 
     p = sub.add_parser(
         "daemon",
         help="bincfid, the service that rewrites a missing module while a wait-mode process waits",
         description="run: serve in the foreground; start: in the background (or start the systemd socket); stop "
         "[--abort]: stop it (running rewrites finish unless --abort); status; log [-f]; enable/disable: the systemd "
-        "user units (the service starts at the first request)",
+        "user units (the service starts at the first request); with --system: one service, run by root, for every user",
     )
     p.add_argument("action", choices=("run", "start", "stop", "status", "log", "enable", "disable"))
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.add_argument("--socket", help="socket path (default: $BINCFI_SOCKET, else $XDG_RUNTIME_DIR/bincfi/bincfid.sock, else /run/user/UID/bincfi/bincfid.sock, else STORE/tmp/bincfid.sock)")
     p.add_argument("--loader", type=Path, help="interpreter for copies of executables (default /lib64/ld-bincfi64.so.2)")
     p.add_argument("-j", "--jobs", type=int, help="rewrites at once (default: half the cores, at most 8)")
@@ -57,7 +59,13 @@ def add_parser(sub) -> None:
 def cmd_daemon(args: argparse.Namespace, root: Path) -> int:
     from bincfi.daemon import protocol
 
-    sock = args.socket or protocol.default_socket(root=root.absolute())
+    args.system = system.is_shared(root)
+    if args.system:
+        root = system.STORE  # the directory of the trees: its log and its locks
+        if os.geteuid() != 0:
+            _say("the system bincfid is root's: use sudo")
+            return 2
+    sock = args.socket or (system.SOCKET if args.system else protocol.default_socket(root=root.absolute()))
     return {"run": _run, "start": _start, "stop": _stop, "status": _status, "log": _log,
             "enable": _enable, "disable": _disable}[args.action](args, root.absolute(), sock)
 
@@ -73,9 +81,15 @@ def _run(args, root: Path, sock: str) -> int:
     from bincfi.daemon.listener import ListenerError
     from bincfi.daemon.service import STOP_TIMEOUT, Service
 
-    service = Service(root, sock, loader=str(args.loader) if args.loader else None, jobs=args.jobs,
-                      prefetch=not args.no_prefetch,
-                      stop_timeout=args.timeout if args.timeout is not None else STOP_TIMEOUT)
+    loader = str(args.loader) if args.loader else None
+    stop_timeout = args.timeout if args.timeout is not None else STOP_TIMEOUT
+    if args.system:
+        from bincfi.daemon.system import SystemService
+
+        service = SystemService(sock, loader=loader, jobs=args.jobs, stop_timeout=stop_timeout)
+    else:
+        service = Service(root, sock, loader=loader, jobs=args.jobs, prefetch=not args.no_prefetch,
+                          stop_timeout=stop_timeout)
     ready = args.ready_fd
 
     def started() -> None:
@@ -94,18 +108,20 @@ def _run(args, root: Path, sock: str) -> int:
         return 1
 
 
-def _units_enabled() -> bool:
-    return _systemctl("is-enabled", "--quiet", "bincfid.socket", check=False) == 0
+def _units_enabled(args) -> bool:
+    return _systemctl(args, "is-enabled", "--quiet", "bincfid.socket", check=False) == 0
 
 
-def _systemctl(*words: str, check: bool = True) -> int:
+def _systemctl(args, *words: str, check: bool = True) -> int:
+    """systemctl for the system's units (--system) or the user's."""
+    words = words if args.system else ("--user", *words)
     if shutil.which("systemctl") is None:
         if check:
             raise OSError("systemctl is not available")
         return 1
-    out = subprocess.run(["systemctl", "--user", *words], capture_output=True, text=True)
+    out = subprocess.run(["systemctl", *words], capture_output=True, text=True)
     if check and out.returncode:
-        raise OSError(f"systemctl --user {' '.join(words)}: {out.stderr.strip() or f'status {out.returncode}'}")
+        raise OSError(f"systemctl {' '.join(words)}: {out.stderr.strip() or f'status {out.returncode}'}")
     return out.returncode
 
 
@@ -133,12 +149,12 @@ def _start(args, root: Path, sock: str) -> int:
     if (pid := running_pid(sock)) is not None:
         print(f"bincfid already runs (pid {pid}) on {sock}")
         return 0
-    if args.socket is None and _units_enabled():
-        _systemctl("start", "bincfid.socket")
+    if args.socket is None and _units_enabled(args):
+        _systemctl(args, "start", "bincfid.socket")
         print("bincfid.socket started: the service starts at the first request (systemd)")
         return 0
     r, w = os.pipe()
-    words = [str(Path(sys.prefix) / "bin" / "bincfi"), "daemon", "run", "--store", str(root), "--socket", sock,
+    words = [str(Path(sys.prefix) / "bin" / "bincfi"), "daemon", "run", "--store", system.NAME if args.system else str(root), "--socket", sock,
              "--ready-fd", str(w)]
     if args.loader:
         words += ["--loader", str(args.loader)]
@@ -191,11 +207,11 @@ def _stop(args, root: Path, sock: str) -> int:
     from bincfi.daemon.listener import running_pid
     from bincfi.daemon.service import STOP_TIMEOUT
 
-    systemd = args.socket is None and _units_enabled()
+    systemd = args.socket is None and _units_enabled(args)
     pid = running_pid(sock)
     if pid is None:
         if systemd:
-            _systemctl("stop", "bincfid.socket", check=False)
+            _systemctl(args, "stop", "bincfid.socket", check=False)
             print("bincfid was not running; bincfid.socket stopped (until `bincfi daemon start` or the next login)")
         else:
             print("bincfid is not running")
@@ -227,7 +243,7 @@ def _stop(args, root: Path, sock: str) -> int:
         _say(f"bincfid (pid {pid}) has not stopped after {timeout:.0f} s")
         return 1
     if systemd:
-        _systemctl("stop", "bincfid.socket", "bincfid.service", check=False)
+        _systemctl(args, "stop", "bincfid.socket", "bincfid.service", check=False)
     if args.abort and answered:
         return _jobs_ended(jobs)
     running = _held_locks(root)
@@ -289,8 +305,8 @@ def _jobs_ended(jobs: dict[int, int | None]) -> int:
 def _held_locks(root: Path) -> int:
     from bincfi import store
 
-    locks = root / store.LOCK_DIR
-    return sum(store.locked(p) for p in locks.iterdir()) if locks.is_dir() else 0
+    roots = [t for _, t in system.trees()] if root == system.STORE else [root]
+    return sum(store.locked(p) for r in roots if (r / store.LOCK_DIR).is_dir() for p in (r / store.LOCK_DIR).iterdir())
 
 
 def _alive(pid: int) -> bool:
@@ -311,7 +327,7 @@ def _status(args, root: Path, sock: str) -> int:
     pid = running_pid(sock)
     reply = _ask(sock, protocol.KIND_STATUS) if pid is not None else None
     if reply is None or reply.type != protocol.STATUS:
-        enabled = args.socket is None and _units_enabled()
+        enabled = args.socket is None and _units_enabled(args)
         if args.json:
             print(json.dumps({"running": False, "socket": sock, "systemd": enabled}))
         else:
@@ -373,46 +389,78 @@ def _print_log(line: str, raw: bool) -> None:
 # -- systemd units ---------------------------------------------------------------------------------
 
 
-def unit_dir() -> Path:
+def unit_dir(system_wide: bool = False) -> Path:
+    if system_wide:
+        return Path("/etc/systemd/system")
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "systemd" / "user"
 
 
-def unit_text(name: str, bincfi: str, words: list[str]) -> str:
-    text = (Path(__file__).parent / "systemd" / name).read_text()
+def _make_account() -> None:
+    """The account that rewrites for root's processes (daemon/system.py), if there is none."""
+    try:
+        system.account()
+    except system.SystemStoreError:
+        r = subprocess.run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+                            "--shell", "/usr/sbin/nologin", "--comment", "binCFI rewriting service", system.ACCOUNT],
+                           capture_output=True, text=True)
+        if r.returncode:
+            raise OSError(f"useradd {system.ACCOUNT}: {r.stderr.strip()}") from None
+        system.account()
+
+
+def unit_text(name: str, bincfi: str, words: list[str], system_wide: bool = False) -> str:
+    d = Path(__file__).parent / "systemd"
+    text = ((d / "system" if system_wide else d) / name).read_text()
     return text.replace("@BINCFI@", bincfi).replace("@ARGS@", " ".join(words))
 
 
 def _enable(args, root: Path, sock: str) -> int:
+    from bincfi import store
     from bincfi.daemon.listener import running_pid
 
     if args.socket is not None:
         _say("--socket: the systemd units use the default socket ($XDG_RUNTIME_DIR/bincfi/bincfid.sock)")
         return 2
-    if (pid := running_pid(sock)) is not None and not _units_enabled():
+    if args.system:
+        from bincfi.daemon.system import untrusted_installation
+
+        os.umask(0o022)  # root may come with a lax one, and root runs what the units say
+        try:
+            if bad := untrusted_installation():
+                raise OSError(bad)
+            system.prepare()
+            if not system.acls_work():
+                raise OSError(f"{system.USERS}: this file system has no POSIX ACLs, which give a user its own copies")
+            _make_account()
+        except (OSError, system.SystemStoreError) as exc:
+            _say(str(exc))
+            return 1
+    if (pid := running_pid(sock)) is not None and not _units_enabled(args):
         _say(f"a bincfid started by hand runs (pid {pid}): stop it first (bincfi daemon stop)")
         return 1
     bincfi = Path(sys.prefix) / "bin" / "bincfi"
     if not bincfi.exists():
         _say(f"{bincfi} does not exist: enable from an installed bincfi")
         return 1
-    words = ["--store", str(root)]
+    words = [] if args.system else ["--store", str(root)]
     if args.loader:
         words += ["--loader", str(args.loader.absolute())]
     if args.jobs:
         words += ["-j", str(args.jobs)]
-    if args.no_prefetch:
+    if args.no_prefetch and not args.system:
         words.append("--no-prefetch")
     if any(c.isspace() or c in "%\\\"'" for w in [str(bincfi), *words] for c in w):
         _say("the path of bincfi or of the store has a space, quote or %: systemd units cannot name it as it is")
         return 1
-    d = unit_dir()
+    d = unit_dir(args.system)
     d.mkdir(parents=True, exist_ok=True)
     for name in UNITS:
-        (d / name).write_text(unit_text(name, str(bincfi), words))
+        text = unit_text(name, str(bincfi), words, args.system)
+        store.atomic(d / name, lambda tmp, text=text: Path(tmp).write_text(text), mode=0o644)
     try:
-        _systemctl("daemon-reload")
-        _systemctl("enable", "--now", "bincfid.socket")
+        _systemctl(args, "daemon-reload")
+        _systemctl(args, "enable", "--now", "bincfid.socket")
     except OSError as exc:
         _say(str(exc))
         return 1
@@ -421,12 +469,12 @@ def _enable(args, root: Path, sock: str) -> int:
 
 
 def _disable(args, root: Path, sock: str) -> int:
-    d = unit_dir()
-    _systemctl("disable", "--now", "bincfid.socket", check=False)
-    _systemctl("stop", "bincfid.service", check=False)
+    d = unit_dir(args.system)
+    _systemctl(args, "disable", "--now", "bincfid.socket", check=False)
+    _systemctl(args, "stop", "bincfid.service", check=False)
     removed = [n for n in UNITS if (d / n).exists()]
     for n in removed:
         (d / n).unlink()
-    _systemctl("daemon-reload", check=False)
+    _systemctl(args, "daemon-reload", check=False)
     print("disabled" + (f"; removed {', '.join(str(d / n) for n in removed)}" if removed else ""))
     return 0

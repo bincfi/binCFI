@@ -25,7 +25,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from bincfi import abi
+from bincfi import abi, system
 from bincfi.daemon import protocol
 from bincfi.analysis.module import Analysis
 from bincfi.disasm import Flow
@@ -105,8 +105,8 @@ def is_static_program(image: ElfImage) -> bool:
 
 def runtime_defines(state_size: int = STATE_PAGES * PAGE) -> list[str]:
     """rt.c's -D flags: the state's size, the format and interface versions (abi.py) and
-    bincfid's protocol (daemon/protocol.py)."""
-    return [f"-DSTATE_SIZE={state_size}", *abi.cflags(), *protocol.cflags()]
+    bincfid's protocol (daemon/protocol.py), and the system store's paths (system.py)."""
+    return [f"-DSTATE_SIZE={state_size}", *abi.cflags(), *protocol.cflags(), *system.cflags()]
 
 
 @functools.lru_cache(maxsize=4)
