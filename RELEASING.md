@@ -59,17 +59,61 @@ project. A pending publisher does not reserve the name. No PyPI token goes in Gi
    [installation guide](docs/installation.md) on a clean machine. Fix a published
    package by releasing a new version. PyPI does not allow overwriting uploaded files.
 
-## Docker toolkit
+## Docker release candidates
 
-The Docker toolkit is released independently of PyPI. Set the published binCFI
-version in `docker/Dockerfile` and run `bash docker/test.sh` on x86-64 Linux.
-The toolkit includes third-party binaries. Before distribution, review their
-licenses, preserve notices and arrange to provide any required corresponding source.
+Use a same-repository branch named `release/X.Y.Z` targeting `main`.
+Update the default `BINCFI_VERSION` in the toolkit Dockerfile along with the
+package version. Keep the branch current with main before merging. Recheck
+after updating the branch. A different source tree requires a fresh candidate.
 
-After merging, run **Actions → Docker toolkit → Run workflow** on `main`.
-The default run only tests. Select **Publish the tested toolkit to GHCR**
-to push the tested toolkit image. The workflow summary gives the exact
-`ghcr.io/bincfi/toolkit:<version>-r<run-id>` reference. Check package visibility
-before announcing availability. Verify a pull with the intended permissions,
-then pass the image by digest as `--build-arg TOOLKIT=ghcr.io/bincfi/toolkit@sha256:...`
-to the [template](docker/Dockerfile.example). The example application images stay local.
+The Docker job skips ordinary and draft PRs. Marking a release PR ready,
+reopening it or pushing to it runs the candidate checks. Review the
+**Docker release candidate** job before merging. It builds a wheel from the
+source archive, uses that wheel inside the toolkit, tests wait and deny and
+checks the configured services with their original and protected loaders.
+The candidate archive includes image tar files, SPDX inventories and a
+manifest with the Git tree, wheel checksum, base digests, image IDs, package
+versions, startup samples and checksums. Retention is 14 days.
+
+### Select images in the release PR
+
+Set `test` and `publish` in [the catalog](docker/catalog.toml). The toolkit
+is always tested. Only tested services and the toolkit can be published.
+Leave `publish = []` for a Python-only release. To publish, review third-party
+licenses and redistribution obligations, preserve notices and make required
+corresponding sources available. Set `source_url` to the reviewed HTTPS
+sources and notices page. Automated SBOM and file checks cover only part of
+this review.
+
+Before the first image release, create a GitHub environment called `ghcr`.
+Require a maintainer review and restrict deployments to tags matching `v*`.
+Allow the repository workflow to create packages in the organization. For
+existing packages, grant this repository write access. Ensure each name is
+available and intended for public distribution. Making a package public is
+irreversible. Never publish a private application or include secrets.
+
+### Promote the tested images
+
+Publishing a stable GitHub release runs **Publish release images** separately
+from PyPI. A tag push alone does nothing. The resolver looks for a successful
+run of the candidate workflow in this repository with the tagged tree. Check
+the run and the release contents before approving the environment. The
+publisher validates checksums, loads the tested archives and pushes versioned
+tags. It never builds images. If a new package starts private, check the
+package contents, make it public on GitHub and rerun the failed job. An
+existing version tag with a different image ID stops promotion.
+
+After anonymous digest pulls and smoke checks, the workflow attaches
+`bincfi-images.json` and SPDX files to the GitHub release and advances
+`latest`. Pages reads these assets to refresh the public catalog. Verify
+the catalog and try a digest pull with an empty Docker config. If the catalog
+build fails, rerun Pages. For rollback, redeploy the previously recorded
+digest. If a multi-package update fails, check every tag against the previous
+manifest. Restoring existing tags is best effort because GHCR updates each
+package independently.
+
+If no matching candidate remains, run **Docker release candidate** manually
+on `main` with the existing stable tag, review the new report and rerun
+**Publish release images** from its resolver. Do not change the release
+tag. A conflicting published image requires a new patch release. There
+are no scheduled rebuilds.
