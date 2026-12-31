@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 import capstone
 
 from bincfi.analysis.registers import implicit_writes, reg64
+from bincfi.analysis.retpoline import stores_target
 from bincfi.disasm import Disassembly, Flow, Insn
 from bincfi.disasm.insn import make_decoder
 from bincfi.elf import ElfImage
@@ -160,6 +161,8 @@ class CalleeEffects:
                 self._left -= 1
                 self.counts.instructions += 1
                 insn = insns[k]
+                if insn.flow is Flow.RET and k and insns[k - 1].end == insn.addr and stores_target(insns[k - 1]):
+                    return unknown  # an indirect jump (RW-11)
                 if insn.flow is Flow.RET or (insn.flow is Flow.HALT and insn.mnemonic != "int3"):
                     break  # back in the caller, or never again (a debugger may continue after int3)
                 writes = self._writes(insn)

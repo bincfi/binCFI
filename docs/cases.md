@@ -1213,6 +1213,40 @@ Open cases, and residue that was explained but not changed, are listed at the en
   `test_rewrite_shapes::test_flags_that_reach_a_case_through_its_jump`, `tests/unit/test_flags.py`.
 - **Commit:** the commit "Calls and returns keep the flags where code reads them (RW-10)".
 
+### RW-11 Retpolines (Clang, GCC and lld; OpenSSH built with Clang)
+- **Transfer:** the `ret` that a retpoline uses as an indirect jump, or as a return.
+- **Where:** OpenSSH built with Clang, whose configure turns `-mretpoline` on (issue #20, C25); any program
+  built with GCC's `-mindirect-branch=thunk` or `-mfunction-return=thunk`, or linked with lld's
+  `-z retpolineplt`.
+- **Shape:** `call 1f`, a loop that only speculation reaches, then `1: mov %r11,(%rsp); ret`, which goes to
+  `%r11`, or `1: lea 8(%rsp),%rsp; ret`, which returns to the caller's caller. The code is local and
+  a stripped file has no symbol for it. In lld's PLT all entries call the same two instructions, in PLT0.
+- **Symptom:** `CFI violation: ret (return address changed; shadow stack)` at the first call through a
+  function pointer: the shadow stack held the address the inner `call` pushed, and nothing returns there.
+- **Fix:** a direct call whose callee starts with one of these two pairs never uses its return address
+  (`analysis/retpoline.py`). The call reserves the stack slot and jumps: no shadow stack entry, and no return
+  target after it (`rewrite/retpoline.py`). After `mov %REG,(%rsp)` the slot holds what an indirect call
+  pushes for its check, so the `ret` becomes the rest of an indirect call: the CALL table's check, then `jmp`.
+  It is labelled `icall`, in lld's PLT too. After `lea 8(%rsp),%rsp` the `ret` stays a return, checked
+  against the shadow stack. A callee whose `ret` can be reached without the store keeps the ordinary call
+  and return.
+- **Also:** JT-21 follows a callee to its `ret` to see which registers it leaves alone. A `ret` that goes to a
+  register's value enters another function, so the answer there is now "not known".
+- **Why:** the two instructions alone decide that the return address is overwritten or dropped, so the trap,
+  its padding and the PLT around them need no recognition. The jump gets the policy of every indirect call,
+  and real returns stay strict: an address overwritten before GCC's return thunk is still refused.
+- **Not kept: the protection against Spectre v2.** The trap is never reached, and the jump that replaces the
+  `ret` is predicted like any other. Keeping it in the thunks alone would not protect the program: binCFI's
+  checks end in such jumps at its other indirect calls and in its PLT (docs/usage.md, Limitations).
+- **Not described to unwinders:** in the one instruction between the jump and the store, the slot holds an old
+  stack word, not the trap's address; only a signal handler that interrupts there could see it.
+- **Checked:** Clang-built OpenSSH 9.6p1 in deny mode: login, scp in both protocols (64 MB), sftp and
+  ssh-keygen as natively. Targets against main: each of its four programs loses one, the trap's address;
+  libc, libstdc++, libcrypto, libx264, python3.12, perl and bash are unchanged.
+- **Test:** `tests/unit/test_retpoline.py` (four kinds of trap, bad targets, near misses),
+  `tests/e2e/test_retpoline.py` (Clang, GCC and lld, C and C++), `tests/pairing`.
+- **Commit:** the commit "Retpolines become ordinary checked transfers (RW-11)".
+
 ## Overlay
 
 **Superseded (header format 6, 2026-12-21).** The overlay was removed: a copy keeps every

@@ -73,6 +73,7 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Jump tables: registers a direct call leaves alone (JT-21) | analysis/clobbers.py `CalleeEffects.preserved_by_callee`; analysis/registers.py `implicit_writes` (what an instruction writes besides its operands) |
 | Jump tables that share words with their neighbours (JT-22) | analysis/adjacent.py `recover`, `_settle` (evidence), `table_of`; analysis/jumptables.py `_Code`, `Walker.ways_in` (unused functions) |
 | Flags across calls and returns (RW-10) | analysis/flags.py `flags_read_across`; runtime/lookup.s `__bincfi_keep_flags` |
+| Retpolines (RW-11) | analysis/retpoline.py `find_retpolines`; rewrite/retpoline.py |
 | M5d anchors (setjmp/longjmp, contexts, eh_return) | analysis/anchors.py `find_anchors` |
 | Rewrite pipeline | rewrite/rewriter.py `rewrite` → rewrite/emit.py `Emitter.emit` (RET/CALL tables' keys, header, `_abi_line`) → rewrite/mtt.py `build_table` |
 | Header layout and format | rewrite/emit.py module docstring; src/bincfi/abi.py (`FORMAT`, fields, `cflags`, `made_by`); reader: rewrite/sites.py `RewrittenModule` |
