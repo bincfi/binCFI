@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from bincfi.analysis.targets import BranchKind
+from bincfi.analysis.retpoline import stores_target
 from bincfi.rewrite.rewriter import rewrite
 from tests.e2e.harness import compare_programs, hash_files
 
@@ -74,7 +74,7 @@ def test_compiler_thunks(tmp_path, cfi_runtime, build, language):
     cfi_runtime.put_dependencies(program)
     cfi_runtime.put(program)
     a = rewrite(program, copy, interp=str(cfi_runtime.short_loader)).analysis
-    jumps = [i for i in a.dis if i.mnemonic == "ret" and a.branches[i.addr] is BranchKind.IC]
+    jumps = [i for i in a.dis if i.addr in a.retpolines and stores_target(i)]
     assert jumps and (len(a.retpolines) > len(jumps)) == ("return" in "".join(flags))  # the rest: GCC's return thunks
     env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
     cases = [([], b"42 43\n")] if language == "c++" else [

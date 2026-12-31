@@ -76,13 +76,18 @@ def test_checked_transfers(assemble, tmp_path, kind, reg, trap):
         lea, jmp = translated(call)[:2]
         assert (lea.mnemonic, lea.mem.disp, jmp.mnemonic, jmp.target) == ("lea", -8, "jmp", r.translation[call.target])
         assert cfa_offsets(lea.addr)[jmp.addr] == 16
-    jumps = [i for i in a.dis if i.flow is Flow.RET and a.branches[i.addr] is BranchKind.IC]
-    assert len(jumps) == 1
-    code = translated(jumps[0])[:4]
+    (store,) = [i for i in a.dis if i.addr in a.retpolines and i.mnemonic == "mov"]
+    ret = a.dis.next_insn(store)
+    copied, *code = translated(store)[:5]
+    assert copied.mnemonic == "mov"
     assert [i.mnemonic for i in code] == ["call", "nop", "lea", "jmp"]
     assert code[0].target == module.routine_entry("icall") and (code[3].mem.base, code[3].mem.disp) == ("rsp", -8)
     assert cfa_offsets(code[0].addr)[code[3].addr] == 0  # the target is popped: %rsp is the caller's frame
-    assert module.site(jumps[0].addr).kind is BranchKind.IC
+    assert module.site(ret.addr).kind is BranchKind.IC
+    # What enters at the `ret` itself finds an ordinary return, after the jump.
+    assert r.translation[ret.addr] == code[3].end
+    code = translated(ret)[:3]
+    assert [i.mnemonic for i in code] == ["call", "nop", "ret"] and code[0].target == module.routine_entry("ret")
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -102,6 +107,37 @@ def test_return_thunk_keeps_strict_returns(assemble, tmp_path, kind):
     check_violation(assemble, tmp_path, body, kind, "ret (return address changed; shadow stack)")
 
 
+ENTERED = PROGRAM.replace("2:  mov %r11,(%rsp)\n", "2:  mov %r11,(%rsp)\nlast:\n")
+WAYS_IN = {
+    "jump": ("call other", "other:\n    jmp last"),
+    "branch": ("call other", "other:\n    cmp %rsp, %rsp\n    je last\n    EXIT 3"),
+    "direct call": ("call last", ""),
+    "indirect call": ("lea last(%rip), %rdx\n    call *%rdx", ""),
+    "indirect jump": ("call other", "other:\n    lea last(%rip), %rdx\n    jmp *%rdx"),
+    "data": ("", ".section .rodata\n    .p2align 3\n    .quad last"),  # or bytes that look like it: "Agg" in postgres
+}
+
+
+@pytest.mark.parametrize("way", WAYS_IN)
+@pytest.mark.parametrize("kind", KINDS)
+def test_ret_with_another_way_in(assemble, tmp_path, kind, way):
+    """One `ret`, two uses: the thunk's jump after the store, a return for what enters at it."""
+    use, more = WAYS_IN[way]
+    if way == "data" and kind != "exec":
+        pytest.skip("an absolute address in data")
+    body = ENTERED.replace("    call tail\n", f"    call tail\n    {use}\n    call thunk\n    {use}\n", 1) + more + "\n"
+    r = check_same(assemble, tmp_path, body, kind)
+    assert len(r.analysis.retpolines) == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_ret_with_another_way_in_is_strict(assemble, tmp_path, kind):
+    """A return address overwritten with another call's, then a jump to the thunk's `ret`."""
+    body = ENTERED.replace("    call tail\n    EXIT 0", "    call smash\n    EXIT 1\nother:\n    call tail\nafter:\n    EXIT 0\n"
+                           "smash:\n    lea other(%rip), %rcx\n    add $5, %rcx\n    mov %rcx, (%rsp)\n    jmp last")
+    check_violation(assemble, tmp_path, body, kind, "ret (return address changed; shadow stack)")
+
+
 CALLEE = """
     .globl _start
 _start:
@@ -111,14 +147,11 @@ trap:
     int3
 core:
     {op}
-last:
     ret
 """
 
 
 @pytest.mark.parametrize("before,op", [
-    ("je last", "mov %rax,(%rsp)"),  # a way to the `ret` that skips the store
-    ("lea last(%rip),%rsi", "mov %rax,(%rsp)"),
     ("", "mov %rax,8(%rsp)"),
     ("", "mov (%rsp),%rax"),
     ("", "mov %rsp,(%rsp)"),
@@ -132,18 +165,16 @@ last:
 ])
 def test_other_callees_keep_the_return_check(assemble, before, op):
     a = analyze(ElfImage.from_path(assemble(CALLEE.format(before=before, op=op), kind="exec")))
-    assert not a.retpolines and BranchKind.IC not in a.branches.values()
+    assert not a.retpolines
     trap = next(i for i in a.dis if i.mnemonic == "int3")
     assert a.targets.classes[trap.addr] & TargetClass.RA
 
 
-@pytest.mark.parametrize("op,jump", [
-    ("{disp32} mov %rbx,0(%rsp)", True), ("mov %rbx,(%rsp); rep", True), ("lea 8(%rsp),%rsp", False),
-])
-def test_encodings_and_shared_callees(assemble, op, jump):
+@pytest.mark.parametrize("op", ["{disp32} mov %rbx,0(%rsp)", "mov %rbx,(%rsp); rep", "lea 8(%rsp),%rsp"])
+def test_encodings_and_shared_callees(assemble, op):
     """Several calls of one callee, as in lld's PLT."""
-    a = analyze(ElfImage.from_path(assemble(CALLEE.format(before="call core", op=op).replace("last:\n", ""), kind="exec")))
-    assert len(a.retpolines) == 1 and (BranchKind.IC in a.branches.values()) == jump
+    a = analyze(ElfImage.from_path(assemble(CALLEE.format(before="call core", op=op), kind="exec")))
+    assert len(a.retpolines) == 1
     assert not a.targets.count(TargetClass.RA)
 
 
