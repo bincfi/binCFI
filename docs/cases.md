@@ -1244,7 +1244,8 @@ Open cases, and residue that was explained but not changed, are listed at the en
   ssh-keygen as natively. Targets against main: each of its four programs loses one, the trap's address;
   libc, libstdc++, libcrypto, libx264, python3.12, perl and bash are unchanged.
 - **Test:** `tests/unit/test_retpoline.py` (four kinds of trap, bad targets, near misses),
-  `tests/e2e/test_retpoline.py` (Clang, GCC and lld, C and C++), `tests/pairing`.
+  `tests/e2e/test_retpoline.py` (Clang, GCC with shared and inline thunks, and lld, C and C++),
+  `tests/pairing`; the corpus's `-retpoline` configurations, run and compared with ground truth.
 - **Commit:** the commit "Retpolines become ordinary checked transfers (RW-11)".
 
 ## Overlay

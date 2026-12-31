@@ -277,6 +277,7 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
   - The PR's first version recognised the whole thunk, trap included, and kept a retpoline in the rewritten code and in the calls to the loader's dispatcher (+321 lines of source). Replaced after review: see the decisions below.
   - A by-product: JT-21 took a call through a thunk for one that leaves registers alone; now it doesn't know.
   - **Results:** default suite 1,813 passed, 4 skipped; `--apps` 35 and `--pairing` 7 passed, with an unmodified tracer. Evaluation, deny mode: Clang's OpenSSH 4 of 4 scenarios (login, scp in both protocols, sftp, ssh-keygen), C25 not seen. Targets against main: its four programs lose the trap's address each; libc, libstdc++, libcrypto, libx264, python3.12, perl and bash unchanged. The new pass takes 2 to 13 ms of an analysis of 12 to 22 s.
+  - **At scale (after #42):** the corpus has `-retpoline` configurations (GCC with return thunks, Clang; PIE and not), run and compared with ground truth. coreutils 9.4 built by GCC with thunks (11,679 returns and 663 indirect calls or jumps through them in 109 files): `make check` as natively but for the 6 known skips, no violation. To repeat: `CFLAGS="-g -O2 -fcf-protection=none -mindirect-branch=thunk -mfunction-return=thunk" uv run scripts/coreutils_check.py --workdir DIR` with a new DIR.
 
 ## In Progress
 

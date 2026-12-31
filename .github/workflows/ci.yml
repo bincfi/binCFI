@@ -74,7 +74,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: uv sync --locked
-      - name: Build the test corpus (gcc/clang x PIE/non-PIE x O0/O2)
+      - name: Build the test corpus (gcc/clang x PIE/non-PIE x O0/O2, and with retpolines)
         run: make -C tests/corpus -j"$(nproc)"
       - name: coreutils version
         id: coreutils
