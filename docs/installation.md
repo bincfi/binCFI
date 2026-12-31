@@ -7,7 +7,7 @@ before use.
 
 This page runs a Linux program directly on your host. To work with a container,
 see [Harden a Docker image](https://bincfi.dev/docker/). The Docker commands
-require a newer checkout than the 0.4.0 package.
+require binCFI 0.5.0 or later and a Docker daemon.
 
 ## Requirements
 

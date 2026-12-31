@@ -37,7 +37,7 @@ binCFI enforces CFI on binaries as they are shipped:
 
 ## Status
 
-See the [0.4.0 release notes](docs/releases/0.4.0.md) for on-demand rewriting and upgrade instructions.
+See the [0.5.0 release notes](docs/releases/0.5.0.md) for Docker hardening and upgrade instructions.
 
 - **Whole-process protection:** executables, all their libraries and `ld.so` are rewritten.
 - **Two ways to run:** directly (`./prog.cfi`) or through `bincfi run`.
@@ -50,7 +50,7 @@ See the [0.4.0 release notes](docs/releases/0.4.0.md) for on-demand rewriting an
 - **`/proc/self/exe`** names the program.
 - **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT, Node.js 18 and later (V8) and PostgreSQL's JIT (LLVM). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
-**New in 0.4.0 (M6)** — **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by a service, `bincfid`, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5). `bincfid` runs in one of two ways:
+**Available since 0.4.0 (M6)** — **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by a service, `bincfid`, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5). `bincfid` runs in one of two ways:
 - **Per-user (default):** `bincfi daemon start`. For your own programs; the service needs no root and serves only you.
 - **System (new in 0.5.0):** `sudo /opt/bincfi/bin/bincfi daemon enable --system`. One service for every user, for servers, in particular those that start as root and then switch user, such as Varnish.
 

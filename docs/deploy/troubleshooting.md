@@ -12,10 +12,10 @@ bincfi --version
 bincfi docker --help
 ```
 
-The 0.4.0 PyPI release supports native programs. For the Docker CLI, follow
-the [checkout instructions](../docker.md#harden-an-existing-image). From the
-repository root, `uv run --locked bincfi docker --help` selects the checkout
-even if a different executable appears first in your shell's PATH.
+The Docker commands require version 0.5.0 or later. Follow the
+[installation instructions](../docker.md#harden-an-existing-image).
+If you use a source checkout, run `uv run --locked bincfi docker --help`
+from the repository root to select it explicitly.
 
 ## Docker cannot build the image
 

@@ -66,7 +66,7 @@ uninstall, follow the [user guide](usage.md).
 
 ## Status
 
-[Release 0.4.0](releases/0.4.0.md). binCFI is **a research prototype, not yet for production use**:
+[Release 0.5.0](releases/0.5.0.md) adds Docker image hardening. binCFI is **a research prototype, not yet for production use**:
 
 - It enforces the paper's coarse-grained policy.
 - It has known self-protection gaps: an exploit that can already make policy-compliant calls with

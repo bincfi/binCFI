@@ -17,7 +17,7 @@ cd binCFI
 
 ## Toolkit checks
 
-The toolkit build downloads binCFI 0.4.0 from PyPI.
+The toolkit build downloads binCFI 0.5.0 from PyPI.
 
 ```bash
 docker build -t bincfi-toolkit:phase-b docker

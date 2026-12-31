@@ -7,15 +7,11 @@ integration for native x86-64 Linux, glibc and a single runtime UID.
 ## Harden an existing image
 
 Use the Docker CLI with a local daemon that can build and run Linux amd64 images.
-The host needs Git and [uv](https://docs.astral.sh/uv/). Install the CLI from
-the repository for these commands. The published 0.4.0 wheel supplies the
-in-image rewriter and lacks the Docker subcommand.
+Install binCFI 0.5.0 or later with [uv](https://docs.astral.sh/uv/) or another
+[Python installation method](installation.md#install-the-command).
 
 ```bash
-git clone https://github.com/bincfi/binCFI
-cd binCFI
-uv sync --locked
-source .venv/bin/activate
+uv tool install --python 3.12 --upgrade "bincfi>=0.5.0"
 bincfi docker --help
 ```
 

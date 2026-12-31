@@ -68,13 +68,11 @@ Choose a tab for your environment. All examples target native x86-64 Linux.
 
 === "Docker image"
 
-    Use a local Docker daemon and uv. The Docker commands are in the repository
-    and are absent from the 0.4.0 PyPI release.
+    Use a local Docker daemon and uv. The Docker commands require binCFI 0.5.0 or later.
 
     ```bash
-    git clone https://github.com/bincfi/binCFI
-    cd binCFI
-    uv run --locked bincfi docker harden debian:bookworm-slim -t demo:protected --validate
+    uv tool install --python 3.12 --upgrade "bincfi>=0.5.0"
+    bincfi docker harden debian:bookworm-slim -t demo:protected --validate
     docker run --rm --network none demo:protected /usr/bin/echo 'Hello from binCFI'
     ```
 

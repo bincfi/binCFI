@@ -8,7 +8,7 @@ type: software
 authors:
   - family-names: Zhang
     given-names: Mingwei
-version: 0.4.0
+version: 0.5.0
 date-released: 2026-12-31
 license: BSD-2-Clause AND 0BSD
 repository-code: "https://github.com/bincfi/binCFI"
