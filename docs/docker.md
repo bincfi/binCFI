@@ -5,6 +5,79 @@ uses the application's own dynamic loader and libraries. It builds a separate im
 and keeps the original image available for rollback. This is an experimental
 integration for native x86-64 Linux, glibc and a single runtime UID.
 
+## Harden an existing image
+
+Use the Docker CLI with a local daemon that can build and run Linux amd64 images.
+The host needs the binCFI package with the Docker commands. For this development
+version, run `uv sync --locked` and `source .venv/bin/activate` in the checkout.
+The published 0.4.0 wheel supplies the in-image rewriter only.
+
+For a first test, build a small application image and give its protected copy
+a separate tag.
+
+```bash
+docker build -t myapp:original - <<'EOF_APP'
+FROM debian:bookworm-slim
+USER 65534:65534
+ENTRYPOINT ["/usr/bin/echo"]
+CMD ["hello"]
+EOF_APP
+bincfi docker harden myapp:original -t myapp:protected --validate
+docker run --rm --network none myapp:protected
+docker run --rm --network none myapp:protected "override"
+```
+
+The two runs print `hello` and `override`. Use your own image in place of
+`myapp:original`. Docker uses its local copy or pulls a missing image. Use a
+trusted image and toolkit. The build runs code from both images as root in a
+build stage. The CLI sends only the Dockerfile to the builder. It does not
+push images, install a loader on the host or run the application to discover
+dependencies. Choose an unused output tag. As with `docker build -t`, an
+existing destination tag can be replaced.
+
+The default **wait** build prewarms the startup program and its linked
+libraries, verifies the store, and includes the toolkit for modules first
+seen at runtime. The launcher wraps the original entrypoint, keeping its
+arguments separate from the replaceable default command. The final stage
+inherits the application's user, environment, working directory, ports and
+stop signal. binCFI sets its own store, policy and logging variables.
+
+For an image with a single script as its entrypoint, binCFI also looks up
+the first word of `CMD` as a possible server executable. Complex scripts,
+shell commands and plugins may require additional paths. Pass
+`--prewarm /usr/sbin/nginx` or repeat `--prewarm` for other programs and
+shared objects. Check the [runtime limits](#runtime-limits), especially
+for services that change UID or launch child processes.
+
+`--validate` starts a network-isolated shell as the image user to check loader
+and store access, including write access to the wait service directory.
+Run your application's own smoke tests to verify readiness and coverage.
+The [CLI integration test](https://github.com/bincfi/binCFI/blob/main/docker/test-cli.sh)
+checks NGINX requests, reload and executable mappings.
+
+### Generate a Dockerfile for review
+
+```bash
+bincfi docker generate myapp:original --mode deny -o Dockerfile.bincfi
+docker build -t myapp:fixed - < Dockerfile.bincfi
+docker run --rm --read-only --network none myapp:fixed
+```
+
+Omit `-o` to print to stdout. An existing output file is never overwritten.
+Both commands accept the same mode, prewarm and toolkit options. The default
+Dockerfile embeds the toolkit build from the package and downloads its
+dependencies during construction. To reuse a local build, pass
+`--toolkit bincfi-toolkit:phase-b` after building the toolkit below.
+Use an immutable application reference or regenerate the file whenever the
+source tag changes. The startup metadata comes from the inspected image.
+
+**Deny** also prewarms at build time. It omits the toolkit and requires the
+startup command to begin with an absolute path to an ELF executable. For a
+CMD-only image, a replacement command must also specify an absolute path.
+Use wait for script entrypoints and for programs looked up through PATH.
+Both modes require an image with a startup command, glibc and `/bin/sh`.
+Images with ONBUILD triggers or volumes overlapping binCFI paths are rejected.
+
 ## Run a cloud service
 
 The [cloud group in bincfi-eval](https://github.com/bincfi/bincfi-eval/blob/main/lib/cover.sh)
