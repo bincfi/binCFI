@@ -52,7 +52,7 @@ scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` 
                  cross_version.py (copies of two revisions under each other's loader and mixed: docs/abi.md);
                  retbench/ (run.py: C++ microbenchmarks and a python loop, original vs whole process, optionally against a revision);
                  M5e: roots.py (distribution roots: fetch, run binCFI and its tests inside), anchor_report.py (M5d's glibc/libgcc anchors)
-tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix
+tests/corpus/    small feature programs (src/) and a Makefile building the gcc/clang x PIE/non-PIE x O0/O2 matrix, and O2 with retpolines
 docs/design.md   the approved design and milestone plan
 docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes, violations, overrides, upgrades, limitations, uninstall); keep it in step with the CLI
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items

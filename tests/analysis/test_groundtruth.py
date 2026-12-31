@@ -46,6 +46,7 @@ def check(truth: Truth, a: Analysis, relocations: bool) -> None:
     assert boundary_mismatches(truth, a) == []
     missing_ra = truth.return_addresses - a.targets.of_class(TargetClass.RA)
     assert not missing_ra, sorted(map(hex, missing_ra))[:5]
+    assert not truth.traps & a.targets.of_class(TargetClass.RA)
     # Data inside code is never reachable, and never a target.
     in_data = [x for x in a.reachable | set(a.targets.classes) if any(s <= x < e for s, e in truth.data)]
     assert not in_data, sorted(map(hex, in_data))[:5]
@@ -53,7 +54,8 @@ def check(truth: Truth, a: Analysis, relocations: bool) -> None:
         assert truth.notes == []
         missing_refs = truth.code_refs - a.targets.of_class(INDIRECT)
         assert not missing_refs, sorted(map(hex, missing_refs))[:5]
-        missing_cc = truth.table_targets - a.targets.of_class(TargetClass.CC)
+        # A `goto *` through a retpoline has no jump to read a table for: its labels are constants (CK).
+        missing_cc = truth.table_targets - a.targets.of_class(TargetClass.CC | (TargetClass.CK if truth.traps else 0))
         assert not missing_cc, sorted(map(hex, missing_cc))[:5]
 
 

@@ -51,6 +51,8 @@ int main() {
 BUILDS = {
     "clang": ("clang", "-mretpoline"),
     "gcc": ("gcc", "-fcf-protection=none", "-mindirect-branch=thunk", "-mfunction-return=thunk"),
+    "gcc-inline": ("gcc", "-fcf-protection=none", "-mindirect-branch=thunk-inline", "-mfunction-return=thunk-inline"),
+    "gcc-inline-calls": ("gcc", "-fcf-protection=none", "-mindirect-branch=thunk-inline"),
     "lld": ("clang", "-fuse-ld=lld", "-Wl,-z,retpolineplt,-z,lazy"),
     "lld-now": ("clang", "-fuse-ld=lld", "-Wl,-z,retpolineplt,-z,now"),
 }
@@ -73,7 +75,7 @@ def test_compiler_thunks(tmp_path, cfi_runtime, build, language):
     cfi_runtime.put(program)
     a = rewrite(program, copy, interp=str(cfi_runtime.short_loader)).analysis
     jumps = [i for i in a.dis if i.mnemonic == "ret" and a.branches[i.addr] is BranchKind.IC]
-    assert jumps and (len(a.retpolines) > len(jumps)) == (build == "gcc")  # the rest: GCC's return thunk
+    assert jumps and (len(a.retpolines) > len(jumps)) == ("return" in "".join(flags))  # the rest: GCC's return thunks
     env = cfi_runtime.env(BINCFI_UNINSTRUMENTED="deny")
     cases = [([], b"42 43\n")] if language == "c++" else [
         ([], b"14 -14\n"), (["7"], b"49 49\n"), (["z"], b"7 7\n"),

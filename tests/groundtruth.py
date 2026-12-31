@@ -44,6 +44,7 @@ class Truth:
     data: list[tuple[int, int]] = field(default_factory=list)  # OBJECT ranges inside code
     insns: list[Insn] = field(default_factory=list)
     return_addresses: set[int] = field(default_factory=set)
+    traps: set[int] = field(default_factory=set)  # after a retpoline's inner call: nothing returns there (RW-11)
     code_refs: set[int] = field(default_factory=set)
     table_targets: set[int] = field(default_factory=set)
     notes: list[str] = field(default_factory=list)
@@ -88,6 +89,9 @@ def _split_prefix_skips(image: ElfImage, md, insns: list[Insn], start: int, end:
         out.append(prefix_insn(i.addr, image.read(i.addr, t - i.addr)))
         out.append(from_capstone(next(md.disasm(image.read(t, i.end - t), t, 1))))
     return out
+
+
+THUNKS = ("__llvm_retpoline_", "__x86_indirect_thunk_", "__x86_return_thunk")
 
 
 def decode_functions(image: ElfImage, symbols) -> Truth:
@@ -143,6 +147,9 @@ def decode_functions(image: ElfImage, symbols) -> Truth:
     for i in truth.insns:
         if i.flow is Flow.CALL and i.end in bounds:  # not after a final noreturn call
             truth.return_addresses.add(i.end)
+    # A compiler's thunk starts with that call; GCC gives its symbol no size.
+    truth.traps = {s["st_value"] + 5 for s in symbols if s.name.startswith(THUNKS)}
+    truth.return_addresses -= truth.traps
     return truth
 
 

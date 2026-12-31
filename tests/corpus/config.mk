@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-# Builds one corpus configuration. Invoked by Makefile as: make -f config.mk CONFIG=<cc>-<pie>-<opt>
+# Builds one corpus configuration. Invoked by Makefile as: make -f config.mk CONFIG=<cc>-<pie>-<opt>[-retpoline]
 
 parts := $(subst -, ,$(CONFIG))
 cc_name := $(word 1,$(parts))
@@ -24,8 +24,14 @@ else
   $(error unknown pie mode in CONFIG=$(CONFIG))
 endif
 
+ifeq ($(word 4,$(parts)),retpoline)
+  RETPOLINE := $(RETPOLINE_$(cc_name))
+else ifneq ($(word 4,$(parts)),)
+  $(error unknown variant in CONFIG=$(CONFIG))
+endif
+
 OUT := build/$(CONFIG)
-COMMON := -$(opt) -g -Wall -Wextra -pthread
+COMMON := -$(opt) -g -Wall -Wextra -pthread $(RETPOLINE)
 CFLAGS := $(COMMON) -std=gnu11  # GCC 7 (openSUSE Leap 15.6) has no gnu17
 CXXFLAGS := $(COMMON) -std=c++17
 GTFLAGS := -Wl,--emit-relocs
