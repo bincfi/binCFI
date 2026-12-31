@@ -3,7 +3,7 @@ name: Docker toolkit
 
 on:
   pull_request:
-    paths: [docker/**, .github/workflows/docker.yml]
+    paths: [docker/**, src/bincfi/docker_cli.py, src/bincfi/cli.py, pyproject.toml, .github/workflows/docker.yml]
   workflow_dispatch:
     inputs:
       publish:
@@ -26,6 +26,15 @@ jobs:
         run: bash docker/test.sh
       - name: Compare cloud services before and after rewriting
         run: bash docker/cloud/test.sh
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Generate and harden images with the installed wheel
+        run: |
+          uv build --no-sources
+          uv venv
+          uv pip install dist/*.whl
+          PATH="$PWD/.venv/bin:$PATH" bash docker/test-cli.sh
       - name: Save the tested toolkit
         if: inputs.publish && github.ref == 'refs/heads/main'
         run: docker save bincfi-toolkit:phase-b -o toolkit.tar

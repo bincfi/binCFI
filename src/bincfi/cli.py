@@ -762,6 +762,10 @@ def build_parser() -> argparse.ArgumentParser:
     from bincfi.daemon import cli as daemon_cli
 
     daemon_cli.add_parser(sub)  # bincfi daemon run|start|stop|status|log|enable|disable (daemon/cli.py)
+
+    from bincfi import docker_cli
+
+    docker_cli.add_parser(sub)
     return parser
 
 

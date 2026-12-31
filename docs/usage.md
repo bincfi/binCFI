@@ -548,6 +548,8 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 
 | Command | Purpose |
 |---|---|
+| `bincfi docker generate IMAGE [-o FILE]` | Generate a [Dockerfile](docker.md) for review. |
+| `bincfi docker harden IMAGE -t TAG [--validate]` | Build a protected image. Both Docker commands default to prewarm and wait, with `--mode deny` for fixed workloads. |
 | `sudo bincfi install-loader [--apt-hook]` | Install or refresh `/lib64/ld-bincfi64.so.2` (always rewritten from the system `ld.so`); optionally the apt hook. |
 | `bincfi rewrite PROG -o OUT [--prewarm]` | Write a protected copy of a program, which runs as `./OUT`. |
 | `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--children] [--exclude GLOB] [--no-discover] [--refresh] [-j N] [-q\|-v]` | Rewrite programs and every library they load into the store, predicted from their strings, directories and manifests; with `--children`, also the programs they may start. |
