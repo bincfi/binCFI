@@ -37,6 +37,7 @@ nav:
       - Install with Python: installation.md
       - Harden a Docker image: docker.md
       - Integrate a Dockerfile: deploy/dockerfile.md
+      - Pre-hardened images: deploy/catalog/index.md
       - Cloud service recipes: deploy/services.md
       - Troubleshooting: deploy/troubleshooting.md
   - User guide: usage.md

@@ -117,6 +117,8 @@ and [check the running service](services.md#verify-protection).
 
 ## Pre-hardened images
 
-The public GHCR catalog is planned. The [service recipes](services.md) build
+[Browse the GHCR catalog →](catalog/index.md){ .md-button .md-button--primary }
+
+The [service recipes](services.md) build
 local images today. If a build or startup fails, follow the
 [troubleshooting guide](troubleshooting.md).
