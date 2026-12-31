@@ -167,9 +167,19 @@ def _running(pid: int) -> bool:
     """Not ended. An ended process whose parent is gone stays as a zombie where process 1 does
     not reap it: in a distribution root, pytest itself is process 1 (scripts/roots.py)."""
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+        # A zombie can briefly appear as dead (X) while the kernel reaps it.
+        return state not in {"Z", "X"}
     except (FileNotFoundError, ProcessLookupError):
         return False
+
+
+def test_reaping_a_worker_keeps_it_stopped(monkeypatch):
+    states = iter(["R", "Z", "X"])
+    monkeypatch.setattr(Path, "read_text", lambda self: f"123 (worker) {next(states)}")
+    assert _running(123)
+    assert not _running(123)
+    assert not _running(123)
 
 
 def _unfinished(root: Path) -> list[str]:
