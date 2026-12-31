@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+set -eu
+export PATH="/opt/bincfi/tools:$PATH" BINCFI_STORE=/var/lib/bincfi
+cli=/opt/bincfi/bin/bincfi
+"$cli" install-loader
+"$cli" prewarm --no-discover "$@"
+"$cli" store verify

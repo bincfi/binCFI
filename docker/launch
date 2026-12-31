@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+set -eu
+if [ "$#" -eq 0 ]; then
+    echo 'binCFI: supply a program and its arguments' >&2
+    exit 2
+fi
+export BINCFI_STORE=/var/lib/bincfi BINCFI_SOCKET=/var/lib/bincfi/tmp/bincfid.sock
+export BINCFI_UNINSTRUMENTED=wait
+cli=/opt/bincfi/bin/bincfi
+PATH="/opt/bincfi/tools:$PATH" "$cli" daemon start --socket "$BINCFI_SOCKET" -j 1 >&2
+exec "$cli" run -- "$@"

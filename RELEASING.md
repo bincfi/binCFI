@@ -58,3 +58,18 @@ project. A pending publisher does not reserve the name. No PyPI token goes in Gi
 5. Verify the [PyPI page](https://pypi.org/project/bincfi/) and try the
    [installation guide](docs/installation.md) on a clean machine. Fix a published
    package by releasing a new version. PyPI does not allow overwriting uploaded files.
+
+## Docker toolkit
+
+The Docker toolkit is released independently of PyPI. Set the published binCFI
+version in `docker/Dockerfile` and run `bash docker/test.sh` on x86-64 Linux.
+The toolkit includes third-party binaries. Before distribution, review their
+licenses, preserve notices and arrange to provide any required corresponding source.
+
+After merging, run **Actions → Docker toolkit → Run workflow** on `main`.
+The default run only tests. Select **Publish the tested toolkit to GHCR**
+to push the tested toolkit image. The workflow summary gives the exact
+`ghcr.io/bincfi/toolkit:<version>-r<run-id>` reference. Check package visibility
+before announcing availability. Verify a pull with the intended permissions,
+then pass the image by digest as `--build-arg TOOLKIT=ghcr.io/bincfi/toolkit@sha256:...`
+to the [template](docker/Dockerfile.example). The example application images stay local.
