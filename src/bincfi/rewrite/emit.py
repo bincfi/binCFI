@@ -115,7 +115,7 @@ from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
 from bincfi.jit import emit as jit_emit
-from bincfi.rewrite import rseq, sites
+from bincfi.rewrite import retpoline, rseq, sites
 from bincfi.rewrite.ehframe import FramePlan
 from bincfi.rewrite.ldso import GENERIC as GENERIC_HOOK
 from bincfi.rewrite.libffi import MAP_FFI
@@ -443,7 +443,10 @@ class Emitter:
             return
         target = self._target(insn)
         mn = insn.mnemonic
-        if insn.flow is Flow.CALL:
+        if insn.flow is Flow.CALL and insn.target in self.a.retpolines:
+            self.stats.kinds["retpoline_call"] += 1
+            self.out += retpoline.call(insn, target, self.frames)
+        elif insn.flow is Flow.CALL:
             self.stats.kinds["call"] += 1
             self._call_with_stub(insn, [f"\tjmp {target}"])
         elif insn.flow is Flow.JMP:
@@ -517,6 +520,10 @@ class Emitter:
     def _ret(self, insn: Insn) -> None:
         if insn.mnemonic != "ret":
             self._unsupported(insn, f"unsupported return ({insn.mnemonic})")
+            return
+        if self.a.branches.get(insn.addr) is BranchKind.IC:
+            self.stats.kinds["retpoline_jump"] += 1
+            self.out += retpoline.jump(insn, self._lookup_call(insn, BranchKind.IC, "icall"), self.frames)
             return
         self.stats.kinds["ret"] += 1
         a, fr = insn.addr, self.frames

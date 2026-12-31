@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.test_retpoline import PROGRAM as RETPOLINE
 from tests.unit.test_rewrite_shapes import JUMP_TABLE_RED_ZONE, PAIRED, PRELUDE
 
 from bincfi.rewrite.rewriter import rewrite
@@ -47,9 +48,9 @@ def trace(tracer: Path, argv, env=None, timeout: float = 600):
 
 
 @pytest.mark.parametrize("kind", ["exec", "static-pie"])
-@pytest.mark.parametrize("shape", ["calls", "jump_table"])
+@pytest.mark.parametrize("shape", ["calls", "jump_table", "retpoline"])
 def test_static_program_pairs(assemble, tmp_path, tracer, kind, shape):
-    body = {"calls": PAIRED, "jump_table": JUMP_TABLE_RED_ZONE}[shape]
+    body = {"calls": PAIRED, "jump_table": JUMP_TABLE_RED_ZONE, "retpoline": RETPOLINE}[shape]
     copy = tmp_path / "copy"
     rewrite(assemble(PRELUDE + body, kind=kind), copy)
     p, s, bad = trace(tracer, [copy])

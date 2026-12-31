@@ -13,6 +13,7 @@ from bincfi.analysis.flags import flags_read_across
 from bincfi.analysis.jumptables import JumpTable, computed_calls, find_jump_tables, gap_table_targets
 from bincfi.analysis.kcfi import find_kcfi_checks
 from bincfi.analysis.noreturn import noreturn_callees
+from bincfi.analysis.retpoline import find_retpolines
 from bincfi.analysis.targets import (
     CALL_CLASS,
     BranchKind,
@@ -44,6 +45,7 @@ class Analysis:
     counts: Counts = field(default_factory=Counts)  # work of the callee queries (scripts/rewrite_bench.py)
     # Where flags come in from another function, and the instruction that reads them (RW-10)
     flags_read: tuple[int, int] | None = None
+    retpolines: frozenset[int] = frozenset()  # callees that never use their return address (RW-11)
 
 
 def _first_at_or_after(dis: Disassembly, addr: int) -> int:
@@ -151,7 +153,9 @@ def analyze(
         if more:
             return analyze(image, frozenset(more), report)
 
-    call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable)
+    retpolines, retpoline_jumps = find_retpolines(dis, call_targets, targets.classes)
+    branches.update(dict.fromkeys(retpoline_jumps, BranchKind.IC))
+    call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable and i.target not in retpolines)
     targets.add(dis, (i.end for i in call_sites), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)
     evidence = label_jumps(dis, eh, branches, tables)
@@ -170,5 +174,5 @@ def analyze(
         dis, reachable, (entries - ((scanned - code_ptrs) & labels)) | called, noreturn, jumps, targets.of_class(CALL_CLASS)
     )
     return Analysis(
-        image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts, flags_read
+        image, eh, dis, reachable, targets, branches, tables, time.monotonic() - t0, kcfi, evidence, calls.counts, flags_read, retpolines
     )

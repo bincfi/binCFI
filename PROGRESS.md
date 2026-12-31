@@ -2,7 +2,7 @@
 
 > This file is the project's persistent memory. Read it at the start of each session; update it at the end.
 
-_Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables whose base survives a call, tables of hand-written assembly, flags that cross calls; M6 merged: #37; v0.3.0 is the latest release; next M7-4, retpolines, and M7's self-protection; github.com/bincfi/binCFI, public)._
+_Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables whose base survives a call, tables of hand-written assembly, flags that cross calls; M6 merged: #37; v0.3.0 is the latest release; M7-4, retpolines: #42; next M7's self-protection; github.com/bincfi/binCFI, public)._
 
 ## Done
 
@@ -273,6 +273,10 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
   - **The check:** each indirect jump's label, why each table's reading ended, entries passed over, and blocks inside functions that nothing leads to (737 before, none after but 5 unused PLT slots). Two jumps have no table: `jmp *%rax` of crtstuff's `_ITM` hooks. Twelve other modules are unchanged; analysis time +0.6% (noise).
 
 - 2026-12-30: Python packaging. The Python package workflow builds the wheel from the source archive and tests a clean install with a private loader and wait mode. `prewarm` and `audit --loader` check the selected loader. See RELEASING.md for Trusted Publishing setup. The first PyPI release still needs a new version after v0.3.0.
+- 2026-12-30: **M7-4, retpolines** (issue #20, RW-11, PR #42). Programs built with retpolines (Clang's OpenSSH) stopped at their first call through a pointer. A callee that starts by overwriting or dropping its return address is now called without a shadow stack entry, and a `ret` that goes to a register's value is checked and labelled as an indirect call (`analysis/retpoline.py`, `rewrite/retpoline.py`; the runtime is unchanged).
+  - The PR's first version recognised the whole thunk, trap included, and kept a retpoline in the rewritten code and in the calls to the loader's dispatcher (+321 lines of source). Replaced after review: see the decisions below.
+  - A by-product: JT-21 took a call through a thunk for one that leaves registers alone; now it doesn't know.
+  - **Results:** default suite 1,813 passed, 4 skipped; `--apps` 35 and `--pairing` 7 passed, with an unmodified tracer. Evaluation, deny mode: Clang's OpenSSH 4 of 4 scenarios (login, scp in both protocols, sftp, ssh-keygen), C25 not seen. Targets against main: its four programs lose the trap's address each; libc, libstdc++, libcrypto, libx264, python3.12, perl and bash unchanged. The new pass takes 2 to 13 ms of an analysis of 12 to 22 s.
 
 ## In Progress
 
@@ -350,7 +354,6 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
 
 ## Next
 
-- **M7-4, retpolines** (issue #20): its own design and PR.
 - **PHP and Node gaps** (docs/jit-status.md, user 2026-12-26: neither is fully supported yet): run what is not measured (Node's other test directories, native addons, nodejs.org builds; mod_php, ZTS) and decide `opcache.huge_code_pages` (P1).
 - **JIT engines after v2 Phase 3** (opcache and V8 done): HotSpot; CPython's `-X perf_jit` (its jitdump file is mapped R|X) and experimental JIT; LuaJIT, LLVM. A static → JIT cache only with a zone generation every module can read (design.md "JIT engines", item 6).
 - User, after publishing (the repository is public; checked 2026-12-20: both still off): turn on private vulnerability reporting (SECURITY.md points to it) and protect `main` against force-pushes. Confirm the BibTeX pages (337–352) and the rights question if not done.
@@ -520,3 +523,5 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
 | 2026-12-30 | Calls and returns keep the flags in a module whose code reads them from the other side, and only there (RW-10); this replaces "flags are dead at a call or a return" | Assembly passes values in them (x265, x264, dav1d, libcrypto), and without them these libraries computed something else and said nothing. Keeping them in every module made virtual calls 25% slower. Looking for the reader needs no knowledge of callers or callees, and an instruction the scan does not know can only cost time |
 | 2026-12-30 | A word that is a valid target from the bases of two jump tables goes to the one with evidence about its destination, else to neither (JT-22; review of #40, before: to both) | An instruction boundary does not show that a dispatch can get there: 80 of libdav1d's new targets were no cases. The evidence finds every case in six labelled builds of dav1d, four of them not looked at while the rule was made, and leaves 1 |
 | 2026-12-30 | An entry with the address of the end of the jump's own function is passed over in a table without a bound (JT-25), instead of proving bounds from masks and shifted checks | Same targets in LLVM 17, 18 and 20. The proof helps only tables with such a check; the others would still be complete or not by the padding after their function |
+| 2026-12-30 | Retpolines are supported for functionality only: each becomes an ordinary checked transfer, and its protection against Spectre v2 is not kept (RW-11; docs/usage.md, Limitations) | User. Measured on rewritten programs by training the branch predictor (i7-13650HX, same process): with a retpoline kept in the thunks and the dispatcher calls, the thunks could not be mistrained (0%), but the ordinary PLT calls beside them could (30 to 45% of tries). So the program was not protected, and every PLT call of such a module cost 9 ns more |
+| 2026-12-30 | A retpoline is recognised by its callee's two instructions alone (`mov %REG,(%rsp); ret`, `lea 8(%rsp),%rsp; ret`), not by its trap or a name | They alone decide that the return address is not used. Traps without `lfence` or made of `int3`, and lld's shared PLT0, need nothing more |
