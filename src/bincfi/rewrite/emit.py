@@ -111,6 +111,7 @@ from bincfi import abi
 from bincfi.analysis.module import Analysis
 from bincfi.analysis.jumptables import reg64
 from bincfi.analysis.anchors import HOOK_STACK, RET_CTX, RET_JUMP, find_anchors
+from bincfi.analysis.retpoline import stores_target
 from bincfi.analysis.targets import CALL_CLASS, RET_CLASS, BranchKind
 from bincfi.disasm import Flow, Insn
 from bincfi.disasm.insn import LEGACY_PREFIXES
@@ -542,10 +543,6 @@ class Emitter:
         if insn.mnemonic != "ret":
             self._unsupported(insn, f"unsupported return ({insn.mnemonic})")
             return
-        if self.a.branches.get(insn.addr) is BranchKind.IC:
-            self.stats.kinds["retpoline_jump"] += 1
-            self.out += retpoline.jump(insn, self._lookup_call(insn, BranchKind.IC, "icall"), self.frames)
-            return
         self.stats.kinds["ret"] += 1
         a, fr = insn.addr, self.frames
         dead = fr.dead_slots(a)  # slots below %rsp that the call below overwrites (rewrite/ehframe.py)
@@ -658,6 +655,11 @@ class Emitter:
             if insn.rip_ref is None:
                 self.stats.kinds["copy"] += 1
             self._raw(insn)
+            if insn.addr in self.a.retpolines and stores_target(insn):
+                # The jump of the `ret` that follows (RW-11). It comes before that `ret`'s label:
+                # what enters there finds an ordinary return.
+                self.stats.kinds["retpoline_jump"] += 1
+                self.out += retpoline.jump(nxt, self._lookup_call(nxt, BranchKind.IC, "icall"), self.frames)
 
     # -- module ----------------------------------------------------------------------------
 

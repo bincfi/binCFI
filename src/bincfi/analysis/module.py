@@ -153,8 +153,7 @@ def analyze(
         if more:
             return analyze(image, frozenset(more), report)
 
-    retpolines, retpoline_jumps = find_retpolines(dis, call_targets, targets.classes)
-    branches.update(dict.fromkeys(retpoline_jumps, BranchKind.IC))
+    retpolines = find_retpolines(dis, call_targets)
     call_sites = (i for i in dis if i.flow is Flow.CALL and i.addr in reachable and i.target not in retpolines)
     targets.add(dis, (i.end for i in call_sites), TargetClass.RA)
     kcfi = find_kcfi_checks(dis, reachable)

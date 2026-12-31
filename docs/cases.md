@@ -1226,10 +1226,17 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Fix:** a direct call whose callee starts with one of these two pairs never uses its return address
   (`analysis/retpoline.py`). The call reserves the stack slot and jumps: no shadow stack entry, and no return
   target after it (`rewrite/retpoline.py`). After `mov %REG,(%rsp)` the slot holds what an indirect call
-  pushes for its check, so the `ret` becomes the rest of an indirect call: the CALL table's check, then `jmp`.
+  pushes for its check, so the rest of an indirect call follows: the CALL table's check, then `jmp`.
   It is labelled `icall`, in lld's PLT too. After `lea 8(%rsp),%rsp` the `ret` stays a return, checked
-  against the shadow stack. A callee whose `ret` can be reached without the store keeps the ordinary call
-  and return.
+  against the shadow stack.
+- **Another way to the `ret`:** the `ret` after the store is translated twice. The jump comes right after the
+  store, before the `ret`'s label, so only the store leads to it; whatever else goes to the `ret` finds an
+  ordinary return, checked against the shadow stack (design.md M2, "Instructions handled as a unit").
+  Recognising the thunk therefore never depends on what else targets its `ret`. The first version kept the
+  ordinary call and return if anything did, and in a position-dependent program a word of data that looks
+  like the address is enough: PostgreSQL 16's server built with GCC's `thunk-inline` has 17,562 thunks, and
+  the text "Agg" is the address of the `ret` of one in `DropSubscription`: `DROP SUBSCRIPTION` with a slot
+  stopped there with the violation above.
 - **Also:** JT-21 follows a callee to its `ret` to see which registers it leaves alone. A `ret` that goes to a
   register's value enters another function, so the answer there is now "not known".
 - **Why:** the two instructions alone decide that the return address is overwritten or dropped, so the trap,
@@ -1243,10 +1250,13 @@ Open cases, and residue that was explained but not changed, are listed at the en
 - **Checked:** Clang-built OpenSSH 9.6p1 in deny mode: login, scp in both protocols (64 MB), sftp and
   ssh-keygen as natively. Targets against main: each of its four programs loses one, the trap's address;
   libc, libstdc++, libcrypto, libx264, python3.12, perl and bash are unchanged.
-- **Test:** `tests/unit/test_retpoline.py` (four kinds of trap, bad targets, near misses),
+  At scale, every thunk the compilers emitted is found and nothing else: 25,318 in seven builds of
+  PostgreSQL 16's server and SQLite (GCC shared and inline, Clang; PIE and not).
+- **Test:** `tests/unit/test_retpoline.py` (four kinds of trap, bad targets, near misses, six ways to the `ret`),
   `tests/e2e/test_retpoline.py` (Clang, GCC with shared and inline thunks, and lld, C and C++),
   `tests/pairing`; the corpus's `-retpoline` configurations, run and compared with ground truth.
-- **Commit:** the commit "Retpolines become ordinary checked transfers (RW-11)".
+- **Commit:** the commits "Retpolines become ordinary checked transfers (RW-11)" and "A retpoline's `ret` that
+  something else reaches is a return there (RW-11)".
 
 ## Overlay
 
