@@ -28,7 +28,7 @@ src/bincfi/      the tool: cli.py, abi.py (the header format and interface versi
                  systemd activation, one service per socket), jobs, scheduler (priorities, memory budget), worker (a job: own session, own limits,
                  outlives the service), service (the selectors loop), cli (`bincfi daemon`), systemd/ (the user units `daemon enable` writes)
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
-                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8: each engine's facts and
+                 core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8, postgres: each engine's facts and
                  special cases), emit (header fields, gate stubs, the JIT record), optin (`bincfi jit enable` records, notes), cli; runtime/jit.s and runtime/ldso/jit.c
                  (included by rt.c) are its runtime
 tests/unit/      unit tests; test_abi.py: the loader's rule, each copy's interface vector, and the snapshot of each interface's definitions (abi_snapshot.json)
@@ -36,6 +36,7 @@ tests/e2e/       harness.py (run original vs rewritten, hash originals) and end-
                  test_kernel_interfaces.py: every way a code address passes between a process and the kernel (docs/syscalls.md §0, cases A1–A12 and B1–B6)
                  test_jit.py: JIT engines (stand-ins of PCRE2 and CPython's perf trampolines, whole process: zones, gates, opt-in, violations)
                  test_jit_php.py, test_jit_v8.py: stand-ins of PHP (VM, opcache, extensions) and libnode (V8's blob as a static zone, wasm traps)
+                 test_jit_postgres.py: stand-ins of PostgreSQL's engine (program, provider, extension, libLLVM)
                  test_jit_system.py: the system's JIT engines run their JIT code (PCRE2 8/16/32 through jit_pcre2.c, grep -P;
                  CPython's perf trampolines in python3.1x and an embedder of libpython3.1x.so, running jit_cpython.py), opted in and not
 tests/analysis/  ground-truth tests (corpus .gt builds, libc6-dbg, debuginfod symbols); helper in tests/groundtruth.py
@@ -47,6 +48,7 @@ tests/syscalls/  M5: exec following (system/popen/posix_spawn/vfork/execvp, scri
 tests/pairing/   the pairing tracer (opt-in --pairing): tracer.c single-steps rewritten programs; every ret must go where its call pushed
 tests/apps/      the functionality app suite (opt-in --apps; --wait: from an empty store through bincfid): bash, perl, python3, vim, git, curl, lynx, openssl, ssh, poppler, binutils, and C++ programs (gdb, apt, groff, ICU, sgdisk)
 scripts/         fetch_debuginfo.py; coreutils_check.py (coreutils `make check` on rewritten programs); libstdcxx_check.py (libstdc++'s test suite, original vs whole-process);
+                 postgres_check.py (PostgreSQL's own tests with its LLVM JIT forced, original vs protected server);
                  analysis studies: target_stats.py (targets per class, CALL/RET table sizes, IFUNC, site labels), fde_truth.py (ground truth from unwind tables),
                  compare_analysis.py (working tree vs a revision), rewrite_bench.py (time and memory of rewriting vs a revision), scan_system.py (robustness sweep), endbr_check.py (CALL table vs endbr64);
                  cross_version.py (copies of two revisions under each other's loader and mixed: docs/abi.md);
@@ -58,7 +60,7 @@ docs/usage.md    the user guide, end to end (install, rewrite/prewarm/run, modes
 docs/syscalls.md every system call binCFI handles (loader hooks, exec following, /proc/self/exe, executable memory, concurrency), what it does not, open items
 docs/cases.md    every exceptional case fixed: transfer type, binary/function, shape, symptom, fix, justification, test, commit
 docs/abi.md      interface versions: which loader runs which rewritten copy, how prewarm finds outdated copies, how to bump a field; its history
-docs/jit-status.md  PHP 8 and Node.js under binCFI: what is measured, known gaps, what is not measured (keep in step with the JIT work)
+docs/jit-status.md  PHP 8, Node.js and PostgreSQL's JIT under binCFI: what is measured, known gaps, what is not measured (keep in step with the JIT work)
 docs/compat.md   supported systems (glibc 2.28 and later), what binCFI itself needs, how the distribution roots test it, version differences, M5d's glibc/libgcc anchors
 ```
 
@@ -80,8 +82,8 @@ Look here before searching. Names are functions (grep `def NAME` / `NAME(`), not
 | Loader build | rewrite/ldso.py `runtime_source`, `prepare` (syscall hooks); deploy.py `install_loader` |
 | Loader runtime: dispatch | runtime/ldso/rt.c `rt_dispatch` (cross-module lookups), `mtt_lookup`; runtime/lookup.s (in-module lookups) |
 | Loader runtime: opening copies | rt.c `read_elf`, `store_open`, `swap_in`, `abi_refused`, `report_original`, `register_mapped` |
-| JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`) |
-| JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`; runtime/jit.s |
+| JIT: facts and entries | jit/__init__.py `identify`, `plan`, `patch`; jit/core.py `exec_requests`, `plan_entries`; jit/engines/*.py `facts` (v8: `find_v8_blob`; postgres: functions looked up by name, jit/core.py `lookup_sites`) |
+| JIT: copy contents and runtime | jit/emit.py (`header`, `tables`, `untabled`, gates); runtime/ldso/jit.c `jit_open`, `jit_exec_request`, `jit_dispatch`, `jit_static_dispatch`, `stub_for`; rt.c `grow_mods`; runtime/jit.s |
 | Store, prewarm, audit | store.py `put` (the module lock, re-check, `verify_copy`, meta), `lookup`, `outdated`, `module_lock`, `gc`, `refresh_candidates`; deploy.py `prewarm`, `prewarm_modules`, `audit`, `dependencies` |
 | Wait mode: the service (M6) | daemon/service.py `Service._request` (hit, failure cache, join, new job), `_ended`, `_begin_stop`; daemon/scheduler.py; daemon/worker.py `run`, `_job`; daemon/protocol.py `cflags`, `default_socket` |
 | Wait mode: the loader (M6) | runtime/ldso/waitc.c `wait_copy` (request, progress line, recovery: store, lock, reconnect); rt.c `wait_in`/`rt_openat`, `check_copy`, `deny_why`, `static_main`, `exec_follow`, `wait_settings` |
@@ -148,10 +150,12 @@ uv run bincfi daemon run|start|stop|status|log|enable|disable [--store DIR] [--s
 uv run pytest --apps --wait tests/apps   # the app suite from an empty store, through bincfid
 uv run bincfi sites FILE [--all] [--site ADDR]   # a rewritten file's indirect-branch sites: label, policy, evidence, relaxed
 uv run bincfi override add|remove|list ORIGINAL [SITE...] [--reason TEXT]   # relax a mislabelled jump to CALL-then-RET (store copy patched by rename)
-uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8):
+uv run bincfi jit enable|disable|status [PROG] [ENGINE...] [--store DIR]   # opt a program in to its JIT engines (pcre2, cpython-perf, opcache, v8, postgres-llvm):
                                  # a record under <store>/jit/ and a word in its store copy's header; launching is unchanged
 uv run scripts/coreutils_check.py   # coreutils make check, whole-process; builds coreutils 9.4 under ~/.cache/bincfi
 uv run scripts/libstdcxx_check.py [--filter REGEX] [--libs-only] [--launch loader|direct|both]   # libstdc++'s test suite (GCC 13.3.0), each test original vs whole-process deny mode; ~10 min first run, ~3 min after
+uv run scripts/postgres_check.py [--settings inline] [--suites contrib] [--store DIR]   # PostgreSQL's tests with the JIT forced, native vs protected, and not opted in;
+                                 # needs postgresql-16 and -jit; the first run rewrites libLLVM (~10 min, up to 16 GB)
 uv run scripts/fetch_debuginfo.py $(dpkg -L coreutils | grep /usr/bin/)   # debug symbols for ground-truth tests
 uv run scripts/target_stats.py FILE... [--json OUT]       # targets by class, table sizes, ES-only share, IFUNC (resolvers outside CALL must be 0), sites by label
 uv run scripts/compare_analysis.py --base HEAD FILE...   # analysis diff against a revision; exit 1 if a table lost a target

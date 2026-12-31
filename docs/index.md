@@ -37,8 +37,9 @@ programs keep working as before.
 - **No original code runs:** a rewritten copy keeps every original byte, but only its translated
   code executes.
 - **Coverage is checked:** in deny mode, a module binCFI has not rewritten does not run.
-- **JIT engines on request:** PCRE2, Python's perf trampolines, PHP 8's JIT and Node.js 18 and
-  later (V8) run under binCFI for programs opted in with `bincfi jit enable`
+- **JIT engines on request:** PCRE2, Python's perf trampolines, PHP 8's JIT, Node.js 18
+  and later (V8) and PostgreSQL's JIT (LLVM) run under binCFI for programs opted in with
+  `bincfi jit enable`
   ([JIT status](jit-status.md)).
 
 Supported systems: x86-64 Linux with glibc 2.28 or later. Every glibc from 2.28 to 2.44 is tested

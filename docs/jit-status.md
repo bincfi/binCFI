@@ -1,9 +1,9 @@
 # JIT engines: what is supported, and the gaps
 
-Status of PHP 8 (opcache's JIT) and Node.js (V8) under binCFI, as of 2026-12-26. How each engine
-works is in design.md ("JIT engines", v2 Phases 2 and 3); its special cases are in cases.md
-(JIT-1 to JIT-25). Every gap below is either a **known gap** (it does not work, or it weakens the
-policy) or **not measured** (expected to work by design, never run). Neither engine is "fully
+Status of PHP 8 (opcache's JIT) and Node.js (V8) as of 2026-12-26, and of PostgreSQL's LLVM JIT as
+of 2026-12-30, under binCFI. How each engine works is in design.md ("JIT engines", v2 Phases 2 and 3,
+and v3); its special cases are in cases.md (JIT-1 to JIT-29). Every gap below is either a **known gap** (it does not work, or it weakens the
+policy) or **not measured** (expected to work by design, never run). No engine is "fully
 supported" until both lists are empty or each item has been decided.
 
 ## Node.js (V8)
@@ -84,6 +84,58 @@ supported" until both lists are empty or each item has been decided.
 | P4 | Apache with mod_php (`libphp*.so`, opted in through `apache2`/`httpd`) | A common deployment; identified by the rule, never run |
 | P5 | ZTS builds (Fedora's `php-zts`, some container images): an RWX JIT buffer | Checked statically only (Fedora 36, 38, 40) |
 | P6 | PHP 8 in roots other than the eight measured; PHP 7.4 has no JIT and runs as any program | Same rules; nothing version-specific is known |
+
+## PostgreSQL (LLVM)
+
+### Supported and measured
+- PostgreSQL 16.16 with LLVM 17 (Ubuntu 24.04), opted in (`bincfi jit enable
+  /usr/lib/postgresql/16/bin/postgres`), every module rewritten, deny mode. Every query was
+  compiled (`jit_above_cost = 0`), and the same tests ran on the original server beside it
+  (2026-12-30, `scripts/postgres_check.py`):
+
+  | Tests | JIT setting | Passed, protected | Passed, natively | Unlike native |
+  |---|---|---|---|---|
+  | Regression | plain, optimized, inlined | 224 of 224 in each | 224 of 224 in each | 0 |
+  | Isolation | plain, optimized, inlined | 127 of 127 in each | 127 of 127 in each | 0 |
+  | Contrib | plain, optimized, inlined | 159 of 172 in each | 159 of 172 in each | 0 |
+  | Sessions | inlined | 8 of 8 | 8 of 8 | 0 |
+
+  The 13 contrib tests that fail in both give the same output in both: 10 need PL/Perl or
+  PL/Python, which were not installed, and `basic_archive` and two of `test_decoding` need server
+  settings of their own. "Sessions" are the script's own: timeouts and cancels while generated
+  code runs, 3,000 errors caught in one session, parallel workers, extension functions and
+  PL/pgSQL, 1,500 cursors open at once (twice), 1,500 statements in one session.
+- The evaluation's scenarios with the JIT forced, server and client programs protected: SQL,
+  PL/pgSQL and extensions, parallel maintenance, dump and restore, replication, pgbench. All
+  outputs as natively.
+- Not opted in, a query that uses the JIT fails ("error during JITing: Permission denied"), and the
+  server goes on; with `jit = off` it works. `lli` (LLVM 18), another program that generates code with LLVM, can't
+  be opted in and is refused its memory.
+- Cost: three queries over 2 million rows, best of 5, in ms (i7-13650HX, WSL2). "Compile" is the time
+  LLVM takes for one query, included in the time before it:
+
+  | Query | JIT off: native, protected | JIT, optimized: native, protected | compile | JIT, inlined: native, protected | compile |
+  |---|---|---|---|---|---|
+  | Filter and sum | 137, 641 (4.7x) | 114, 332 (2.9x) | 16, 33 | 115, 309 (2.7x) | 35, 71 |
+  | Group and aggregate | 341, 1,214 (3.6x) | 286, 782 (2.7x) | 21, 40 | 319, 829 (2.6x) | 61, 120 |
+  | Filter on a generated series | 162, 879 (5.4x) | 153, 668 (4.4x) | 8, 17 | 149, 643 (4.3x) | 15, 32 |
+
+  The JIT makes these queries 1.3 to 2.1 times faster under binCFI (1.1 to 1.2 times natively),
+  because generated code has no checks. Compiling takes about twice as long as natively.
+
+### Known gaps
+| # | Gap | Effect | Real-world likelihood |
+|---|-----|--------|-----------------------|
+| G1 | Inlined code that gives a library outside PostgreSQL (libc, OpenSSL, ...) one of its own functions to call back, or that calls `setjmp` and is jumped back to (JIT-28) | A violation: the session's process stops, and PostgreSQL restarts all sessions. `jit_inline_above_cost = -1` avoids it | None of the functions that Ubuntu's PostgreSQL 16 and its contrib modules ship for inlining does it. An extension that ships bitcode of its own could |
+| G2 | Generated code runs unchecked, and so do the pages of the functions it may call (1,238 pages of `postgres`) | A weaker policy inside opted-in servers, by design | Every opted-in server |
+| G3 | LLVM linked statically into llvmjit.so | Not recognised: the memory is refused, as without the opt-in | Ubuntu 24.04 links it dynamically; other distributions were not looked at |
+
+### Not measured
+| # | What | Why it matters |
+|---|------|----------------|
+| G4 | PostgreSQL versions other than 16, and LLVM other than 17 | The same rules. LLVM 18 was rewritten with the engine's facts found and its use by another program (`lli`) refused; in LLVM 20 the two places binCFI needs (`dlsym`, `mprotect`) were only found and read. PostgreSQL ran with neither |
+| G5 | Extensions outside PostgreSQL's own (PostGIS, TimescaleDB, ...) | Recognised by the same rule (`Pg_magic_func`), never run |
+| G6 | JIT profiling (`jit_profiling_support`) and debugging (`jit_debugging_support`) | The perf listener's request for executable memory stays refused |
 
 ## Next
 The cheapest step toward "fully supported" is to decide N4 (addons on V8's C++ interface) and P1,

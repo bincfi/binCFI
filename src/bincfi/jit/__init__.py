@@ -22,7 +22,7 @@ binCFI holds no engine's name or fact, and calls only:
   plan(analysis, runtime)        rewrite/rewriter.py: the engine module, the summary lines
   patch(image, data, module, symbols, code_base)
                                  rewrite/rewriter.py: the entries in the copy's bytes
-  emit.defs/header/runtime/gates/ret_routine/tables
+  emit.defs/header/runtime/gates/ret_routine/resolved/tables
                                  rewrite/emit.py: what the copy's binCFI segment carries
   report_json(analysis), report_lines(analysis)
                                  analysis/report.py: `bincfi analyze`
@@ -62,7 +62,8 @@ def identify(a) -> tuple[JitModule | None, str | None]:
     except JitError as e:
         return None, f"{engine.name} engine not supported here ({e}); its JIT stays denied"
     functions, labels, forwarded = ep.functions, ep.labels, ep.forwarded
-    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, ep.native, tuple(allowed.zones), ep.islands, tuple(allowed.moved))
+    jm = JitModule(engine, tuple(allowed.requesters), functions, labels, forwarded, ep.native, tuple(allowed.zones), ep.islands,
+                   tuple(allowed.moved), tuple(allowed.resolvers))
     n = len(functions) + len(labels)
     sites = f"{len(jm.requesters)} allocation site{'s' if len(jm.requesters) != 1 else ''}"
     line = f"{engine.name} engine: {n} entries on {len(jm.pages)} pages, {sites}"
@@ -78,6 +79,8 @@ def identify(a) -> tuple[JitModule | None, str | None]:
         line += f"; static zone {lo:#x}-{hi:#x} ({hi - lo} bytes, runs natively)"
     if jm.moved:
         line += f"; {len(jm.moved)} return{'s' if len(jm.moved) != 1 else ''} may follow moved JIT code"
+    if jm.resolvers:
+        line += "; functions of other libraries that it looks up by name get stubs at run time"
     return jm, line
 
 

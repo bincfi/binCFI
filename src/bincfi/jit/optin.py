@@ -38,6 +38,15 @@ def read(root: str | os.PathLike, program: str | os.PathLike) -> list[str]:
     return [w for line in p.read_text().splitlines() if (w := line.strip()) and not w.startswith("#")]
 
 
+def check(program: str | os.PathLike, engines: Iterable[str]) -> None:
+    """ValueError if one of `engines` is one program's use of a general library
+    (Engine.own_program) and `program` is not that program."""
+    for name in engines:
+        e = ENGINE_BY_NAME.get(name)
+        if e is not None and e.own_program and listed(ElfImage.from_path(program)) is not e:
+            raise ValueError(f"the {name} engine is for its own program only, and {program} is not it (docs/usage.md)")
+
+
 def write(root: str | os.PathLike, program: str | os.PathLike, engines: list[str]) -> Path:
     from bincfi.store import atomic
 
@@ -128,7 +137,7 @@ def engines_loaded(program: Path) -> list[str]:
             e = listed(ElfImage.from_path(path))
         except (OSError, UnsupportedBinary, ValueError):
             continue
-        if e is not None and e.name not in out:
+        if e is not None and e.name not in out and (not e.own_program or path == program):
             out.append(e.name)
     return out
 

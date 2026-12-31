@@ -3579,6 +3579,69 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** the commits "Follow a return address into JIT code its engine moved" and "Only
   V8's CheckStackGuardState may follow moved JIT code".
 
+### JIT-27 PostgreSQL's generated code calls functions by addresses PostgreSQL embeds in it
+- **Transfer:** LLVM's generated code → functions of `postgres`, llvmjit.so and the extensions
+  (jit/engines/postgres.py `facts`).
+- **Where:** PostgreSQL 11 and later with `jit = on`, the default since 12.
+- **Shape:** two ways to a function. By name: a built-in or an extension's C function, through
+  libLLVM's lookup or PostgreSQL's `load_external_function`. As a constant: `fn_addr` of a
+  function it has no name for, `paramfunc` (PL/pgSQL's are static functions of plpgsql.so) and
+  `subscriptfunc`.
+- **Symptom:** the memory was refused (no supported engine): "error during JITing: Permission
+  denied", and the query failed.
+- **Fix:** an engine of several modules, as PHP's (JIT-14): the program, every library with
+  `Pg_magic_func`, and libLLVM. The allowed set of the first two: their exported functions and
+  those they take the address of. libLLVM makes the memory and has no entries.
+- **Why:** PostgreSQL refuses to load a library without `Pg_magic_func`, so no extension is
+  missed. A name found in a module is one of its exports; an address PostgreSQL embeds was
+  taken by some module of the engine. The engine is limited to PostgreSQL: another program's
+  LLVM code calls other things (`Engine.own_program`; the loader checks it too).
+- **Test:** `test_jit_postgres::test_modules_of_the_engine`, `test_generated_code`,
+  `test_another_program_cannot_be_opted_in`.
+- **Commit:** the commit "PostgreSQL's LLVM JIT".
+
+### JIT-28 Code LLVM inlines calls functions of libraries outside the engine
+- **Transfer:** generated code → libc, libm, and any other library PostgreSQL's code uses.
+- **Where:** PostgreSQL with inlining (`jit_inline_above_cost`, 500,000 by default). In its
+  regression tests with inlining forced: `strlen`, `strncmp`, `sin`, `exp`, `__errno_location`
+  and others. The shipped bitcode names 231 symbols of libc and 25 of libm, and functions of
+  OpenSSL, libxml2, zstd and others.
+- **Shape:** PostgreSQL ships its functions as bitcode; LLVM copies their bodies into the
+  generated code, with their calls. The original address of a libc function is in no entry's
+  page: not executable.
+- **Symptom:** without this fix, a crash at the first such call (SIGSEGV).
+- **Fix:** each name goes through libLLVM's `dlsym`: one PLT entry, reached by calls and tail
+  jumps. The rewriter passes the result to the loader (jit/core.py `lookup_sites`,
+  runtime/jit.s `__bincfi_jit_resolved`), which answers a function without an entry with a stub
+  that does what an entry and its gate do (runtime/ldso/jit.c `stub_for`). Data keeps its
+  address, and so do the vDSO's functions (`gettimeofday`), which run natively anyway.
+- **Why not entries in libc:** they would change the copies every program shares, and allow
+  every function in them. A stub exists only in an opted-in PostgreSQL and only for a function
+  the engine asked for by name.
+- **Not covered:** generated code that gives a library outside the engine one of its own
+  functions to call back, or that calls `setjmp` and is jumped back to: a violation. In the
+  bitcode Ubuntu ships, no function small enough to be inlined does either. An extension's
+  could: `jit_inline_above_cost = -1` avoids it.
+- **Test:** `test_jit_postgres::test_generated_code` (calls and tail jumps to `dlsym`, data, 190
+  stubs, a stub called through a pointer), `test_a_library_outside_cannot_enter_generated_code`.
+- **Commit:** the commit "PostgreSQL's LLVM JIT".
+
+### JIT-29 LLVM makes a separate piece of executable memory for each query
+- **Transfer:** none: the loader's table of modules and zones (rt.c `grow_mods`).
+- **Where:** PostgreSQL: one zone per open cursor or running statement with generated code (400
+  open cursors: 399 separate ranges, measured natively).
+- **Shape:** the ranges do not touch (each is followed by its data), so they cannot be merged.
+- **Symptom:** with the table's fixed 512 entries, about 440 live ranges would be the limit, and
+  the next request would be refused ("too many modules and zones"): a query that fails in a
+  session PostgreSQL itself has no trouble with. Rare in practice.
+- **Fix:** a full table moves to a mapping of twice its size. Processes that never fill the first
+  one do nothing new.
+- **Why:** readers take no lock: the old mapping stays, and the count is read before the
+  table, so a reader never goes past the table it has.
+- **Test:** `test_jit_postgres::test_generated_code` (3,000 zones at once, half of them unmapped, then
+  a fork).
+- **Commit:** the commit "PostgreSQL's LLVM JIT".
+
 ## Open cases and explained residue
 
 - **A function placed right after a call to a noreturn function is a return target.** In

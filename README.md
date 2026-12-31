@@ -48,7 +48,7 @@ See the [0.4.0 release notes](docs/releases/0.4.0.md) for on-demand rewriting an
 - **Code addresses passed to and from the kernel follow fixed rules:** signal handlers, signal return, rseq critical sections and the vDSO ([docs/syscalls.md](docs/syscalls.md) §0). Programs can unwind out of signal handlers.
 - **Child programs are followed through `exec`** (`system`, `popen`, `posix_spawn`, scripts) when the store has them; others run as they are.
 - **`/proc/self/exe`** names the program.
-- **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT and Node.js 18 and later (V8). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
+- **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT, Node.js 18 and later (V8) and PostgreSQL's JIT (LLVM). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
 **New in 0.4.0 (M6)** — **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by `bincfid`, a per-user service, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5).
 

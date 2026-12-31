@@ -16,13 +16,14 @@ import re
 from pathlib import Path
 
 from bincfi.jit.core import Engine
-from bincfi.jit.engines import cpython, opcache, pcre2, v8
+from bincfi.jit.engines import cpython, opcache, pcre2, postgres, v8
 
 ENGINES = (
     Engine(1, "pcre2", pcre2.SONAMES, None, rwx=True, facts=pcre2.facts),  # its 8-, 16- and 32-bit libraries
     Engine(2, "cpython-perf", cpython.SONAMES, cpython.PROGRAMS, rwx=False, facts=cpython.facts),
     Engine(3, "opcache", None, None, rwx=True, facts=opcache.facts, member=opcache.member),  # PHP 8's JIT
     Engine(4, "v8", v8.SONAMES, None, rwx=True, facts=v8.facts, member=v8.member),  # Node.js 18+
+    Engine(5, "postgres-llvm", None, None, rwx=False, facts=postgres.facts, member=postgres.member, own_program=True, plugin=postgres.plugin),
 )
 ENGINE_BY_NAME = {e.name: e for e in ENGINES}
 
@@ -36,6 +37,7 @@ NOTES = (
     (opcache.PROGRAMS, "opcache", "with opcache.jit on, its JIT memory is refused (PHP 8.6 stops at start-up, earlier versions at their first JIT code)"),
     (r"python3\.1[2-9]", "cpython-perf", "`python3 -X perf` and PYTHONPERFSUPPORT=1 fail at start-up"),
     (v8.PROGRAMS, "v8", "it stops at start-up: V8's first call into its builtins is a violation (`--jitless` too)"),
+    (postgres.PROGRAMS, "postgres-llvm", "queries that use its JIT (above jit_above_cost, 100,000 by default) fail; `jit = off` avoids it"),
 )
 
 
