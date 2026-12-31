@@ -78,6 +78,7 @@ The full guide covers protecting installed programs without copies, deny mode, r
 ## Documentation
 
 - [docs/usage.md](docs/usage.md): **how to use binCFI end to end**.
+- [Docker](docs/docker.md) covers prewarming a container and running it in wait or deny mode.
 - [docs/design.md](docs/design.md): the design and milestones.
 - [docs/syscalls.md](docs/syscalls.md): every system call binCFI handles, what it leaves alone, and the known gaps.
 - [docs/cases.md](docs/cases.md): every binary-specific case the analysis and rewriting handle, with the reason.
