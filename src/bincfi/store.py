@@ -132,6 +132,15 @@ def _fsync(path) -> None:
         os.close(fd)
 
 
+def _read_fd(fd: int) -> bytes:
+    """Every byte at `fd`, from its current offset: `store.put` reads the shared-store file it
+    validated on this same descriptor, never by a name it would resolve a second time (LDR-31)."""
+    parts = []
+    while chunk := os.read(fd, 1 << 20):
+        parts.append(chunk)
+    return b"".join(parts)
+
+
 def put(
     root: str | os.PathLike,
     original: str | os.PathLike,
@@ -164,7 +173,14 @@ def put(
     if system.is_shared(root):  # a copy every user runs: only of a file nobody but root can change
         if data is not None:
             raise ValueError("the shared system store takes files, not bytes")
-        system.require_shareable(original)
+        fd = system.open_shareable(original)  # the check and the read are one open (LDR-31)
+        try:
+            st = os.fstat(fd)
+            if mode is None:
+                mode = st.st_mode
+            data = _read_fd(fd)
+        finally:
+            os.close(fd)
     if data is None:
         data = Path(original).read_bytes()
         if mode is None:

@@ -736,9 +736,13 @@ closes every descriptor, calls `setuid(vcache)`, and only then `dlopen`s `vgc.so
 
 **Rules**
 1. The requester's uid is the kernel's (`SO_PEERCRED`: the effective uid at `connect`; one connection per request).
-2. Only a file nobody but root can change gets a copy in the shared tree (`system.why_not_shared`: the file, links
-   followed, and every directory above it; not a sticky directory, where a user can mount a FUSE file system that says
-   what it likes about owners). `store.put` checks it, so every command does; prewarm does not even read others.
+2. Only a file nobody but root can change gets a copy in the shared tree. `store.put` opens the file once and both
+   checks and reads it on that one descriptor (`system.open_shareable`, `why_not_shared_fd`): the file (its `fstat`) and
+   every directory above the real path of the inode it pins (`/proc/self/fd`) must be root's and not writable by others
+   — not a sticky directory, where a user can mount a FUSE file system that says what it likes about owners. One open
+   for the check and the read means no symlink flip or rename can swap the file between them (cases.md LDR-31). The
+   path-based `why_not_shared` stays as an advisory early refusal; `prewarm` uses it to leave others' files out, and
+   does not even read them.
 3. Root handles no user's file. Reads, `fstat` and even `close` of a FUSE file wait for its user's server. The service
    peeks at a request, which leaves the descriptor in the kernel's queue, and the rewriter, already the user, takes it.
 4. A job is a **publisher** (root: holds the lock, copies the result into the tree, records it, parses short JSON lines

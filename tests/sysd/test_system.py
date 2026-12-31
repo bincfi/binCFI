@@ -4,6 +4,7 @@ as root and switch user, whose tree a copy goes to, and what a user cannot do to
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -164,6 +165,52 @@ def test_prewarm_refuses_what_others_can_change(box, victim, tmp, how):
         r = box.root(BINCFI, *words)
         assert r.returncode != 0 and "shared" in r.stdout + r.stderr, r.stdout + r.stderr
     assert not box.exists(store.path_for(system.SHARED, bid))
+
+
+@pytest.mark.parametrize("cmd", ["put", "prewarm"])
+def test_a_symlink_flip_never_reaches_the_shared_tree(box, victim, cmd):
+    """LDR-31: a user flips a symlink between root's library and her own while root adds that
+    path to the shared tree. The ownership check and the read of the bytes are one open, so her
+    file never lands there; whenever a copy does, its bytes are root's. (The TOCTOU the first
+    cut had: the check walked the path, the read re-opened it, and the flip in between won.)"""
+    bid, real, fake = victim
+    real_sha = box.root("sha256sum", real).stdout.split()[0]
+    fake_sha = box.root("sha256sum", fake).stdout.split()[0]
+    assert real_sha and real_sha != fake_sha
+    d = public_dir(box, f"race-{cmd}", ALICE)
+    link = f"{d}/x.so"
+    words = ("store", "put", "--system", link) if cmd == "put" else ("prewarm", "--system", "--no-discover", link)
+    copy, meta = store.path_for(system.SHARED, bid), store.meta_path(system.SHARED, bid)
+    # Static: the link to root's file is taken; the link to the user's own is refused.
+    box.user(ALICE, "ln", "-sf", real, link)
+    assert box.root(BINCFI, *words).returncode == 0 and box.exists(copy)
+    box.root(BINCFI, "store", "forget", "--system", bid)
+    box.user(ALICE, "ln", "-sf", fake, link)
+    r = box.root(BINCFI, *words)
+    assert "shared" in r.stdout + r.stderr and not box.exists(copy), r.stdout + r.stderr
+    # Racing: the flip runs as fast as it can while root adds the path, over and over.
+    flip = f"""
+import os
+print('go', flush=True)
+while True:
+    for t in ({real!r}, {fake!r}):
+        try:
+            os.symlink(t, {d!r} + '/t'); os.rename({d!r} + '/t', {link!r})
+        except OSError:
+            pass
+"""
+    p = subprocess.Popen(box.argv(f"{OPT}/bin/python3", "-c", flip, uid=ALICE), stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline() == "go\n"
+        for _ in range(60):
+            box.root(BINCFI, "store", "forget", "--system", bid)
+            box.root(BINCFI, *words)
+            if box.exists(copy):
+                got = json.loads(box.root("cat", meta).stdout or "{}").get("sha256")
+                assert got == real_sha, f"the shared tree got a file that is not root's (sha256 {got})"
+    finally:
+        box.root("pkill", "-9", "-u", str(ALICE))
+        box.root(BINCFI, "store", "forget", "--system", bid)
 
 
 def test_a_user_cannot_touch_the_store(served, switch, victim):

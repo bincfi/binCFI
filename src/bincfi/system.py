@@ -93,10 +93,65 @@ def why_not_shared(path: str | os.PathLike) -> str:
 
 
 def require_shareable(path: str | os.PathLike) -> None:
-    """Raise unless a copy of `path` may go to the shared tree."""
+    """Raise unless a copy of `path` may go to the shared tree. Advisory, path-based, and racy:
+    `store.put` is the one that decides, on an open descriptor (`open_shareable`). Used only to
+    refuse early, with a clear message, and to leave others' files out of a prewarm set."""
     if why := why_not_shared(path):
         raise SystemStoreError(f"not for the shared system store: {why}, so someone other than root can change this file "
                                "(a process that loads it gets its copy from bincfid, for its own user)")
+
+
+def why_not_shared_fd(fd: int) -> str:
+    """Why the file open at `fd` is not nobody-but-root's, or "". Every check is on the
+    descriptor and on the real path of the inode it pins (`/proc/self/fd`), never on a name
+    resolved a second time: the open fixes one inode, `fstat` says whose it is, and the caller
+    reads the copy from this same descriptor, so a symlink flip or a rename cannot swap the file
+    between the check and the read (LDR-31). The file and every directory above its real path
+    must be root's and not writable by others; a FUSE file that lies about its owner needs a
+    mount somewhere in that path, which a non-root user cannot place inside a chain of root-owned
+    directories (a sticky directory, where they could, is writable by others and so refused)."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return "it is not a regular file"
+    if st.st_uid != 0:
+        return f"it belongs to {user_name(st.st_uid) or st.st_uid}, not root"
+    if st.st_mode & 0o022:
+        return f"it is writable by {'others' if st.st_mode & 0o002 else 'its group'}"
+    try:
+        real = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError as exc:
+        return f"its path cannot be read: {exc.strerror}"
+    if not real.startswith("/") or real.endswith(" (deleted)"):
+        return f"{real} is not an ordinary file in a fixed place"
+    for p in Path(real).parents:
+        try:
+            dst = os.lstat(p)
+        except OSError as exc:
+            return f"{p}: {exc.strerror}"
+        if not stat.S_ISDIR(dst.st_mode):
+            return f"{p} is not a directory"
+        if dst.st_uid != 0:
+            return f"{p} belongs to {user_name(dst.st_uid) or dst.st_uid}, not root"
+        if dst.st_mode & 0o022:
+            return f"{p} is writable by {'others' if dst.st_mode & 0o002 else 'its group'}"
+    return ""
+
+
+def open_shareable(path: str | os.PathLike) -> int:
+    """Open `path` read-only and return the descriptor, or raise: a copy may go to the shared
+    tree only if nobody but root can change the file (`why_not_shared_fd`), and this is the open
+    `store.put` reads the copy from, so the check and the read are one (LDR-31). `O_NONBLOCK` so
+    a symlink to a FIFO or a device does not hang the open; such a file is then refused as not
+    regular. The caller closes the descriptor."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        if why := why_not_shared_fd(fd):
+            raise SystemStoreError(f"not for the shared system store: {why}, so someone other than root can change this "
+                                   "file (a process that loads it gets its copy from bincfid, for its own user)")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def user_name(uid: int) -> str:
