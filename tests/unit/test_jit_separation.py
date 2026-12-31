@@ -11,8 +11,8 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src" / "bincfi"
 JIT_FILES = {SRC / "runtime" / "jit.s", SRC / "runtime" / "ldso" / "jit.c"}
 # engines' names and symbols: PCRE2 (not PCREL, a DWARF encoding), CPython's perf trampolines,
-# PHP's opcache, V8 and Node.js
-ENGINE = re.compile(r"\bpcre2?\b|pcre2_|cpython|_Py[A-Z_]|perf.trampoline|opcache|\bphp|\bv8\b|_ZN2v8|libnode|node\.js", re.IGNORECASE)
+# PHP's opcache, V8 and Node.js, PostgreSQL's LLVM JIT (libLLVM alone is only a large library)
+ENGINE = re.compile(r"\bpcre2?\b|pcre2_|cpython|_Py[A-Z_]|perf.trampoline|opcache|\bphp|\bv8\b|_ZN2v8|libnode|node\.js|postgres|llvmjit|Pg_magic|protectMappedMemory", re.IGNORECASE)
 
 
 def test_general_code_names_no_engine():

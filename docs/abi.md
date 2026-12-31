@@ -132,3 +132,4 @@ interface vector.
 | 2026-12-26 | format 12, every field | 1-1 | new | the interface vector replaces "same format" as the rule; the JIT record of 28 bytes (static zones, cases.md JIT-17/18) and everything before it are version 1 |
 | 2026-12-26 | `jit` | 1-2 | additive | V8's copy asks the loader about the changed return address of one function (shadow stack op 11, cases.md JIT-26); copies of version 1 never ask, and report the violation as before |
 | 2026-12-29 | bincfid's protocol | 1-1 | new | `wait` mode (M6): the loader asks the user's service for a missing copy |
+| 2026-12-30 | `jit` | 1-3 | additive | libLLVM's copy passes the functions it looks up by name to the loader, which answers with stubs (shadow stack op 12, cases.md JIT-28), and a record can limit its engine to its own program (flag 2); copies of versions 1 and 2 do neither |

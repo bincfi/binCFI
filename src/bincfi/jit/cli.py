@@ -53,7 +53,29 @@ def _status(root: Path, program: str | None) -> int:
     return 0
 
 
-def _redo_engine_copies(root: Path, program: Path) -> list[str]:
+def _recorded(root: Path, engines: list[str]) -> list[Path]:
+    """The originals of the store's copies that are modules of `engines` a program loads with
+    dlopen (Engine.plugin: PostgreSQL's extensions and llvmjit.so), and what those load
+    (libLLVM, of the version this llvmjit.so uses; another one in the store stays)."""
+    from bincfi import store
+    from bincfi.deploy import dependencies
+    from bincfi.elf import ElfImage, UnsupportedBinary
+
+    plugin = [f for e in engines if e in ENGINE_BY_NAME and (f := ENGINE_BY_NAME[e].plugin) is not None]
+    if not plugin:
+        return []
+    metas = sorted((root / store.META_DIR).glob("*.json"))
+    out: list[Path] = []
+    for p in sorted({p for m in metas for p in store.read_meta(root, m.name[: -len(".json")]).get("paths", [])}):
+        try:
+            if any(f(ElfImage.from_path(p)) for f in plugin):
+                out += [Path(p), *(d for _, d in dependencies(Path(p)) if d is not None)]
+        except (OSError, UnsupportedBinary, ValueError):
+            continue
+    return out
+
+
+def _redo_engine_copies(root: Path, program: Path, engines: list[str]) -> list[str]:
     """Rewrite the store copies of the program's engine modules (by name) that are not engine
     copies and that another binCFI made: made before binCFI supported their engine, they have
     none of its entries (a libnode copy made before V8 was an engine leaves `node` stopping at
@@ -66,14 +88,13 @@ def _redo_engine_copies(root: Path, program: Path) -> list[str]:
     from bincfi.rewrite.sites import RewrittenModule, SiteError
 
     redone = []
-    for _, path in [(program.name, program), *dependencies(program)]:
-        if path is None:
-            continue
+    paths = [program, *(p for _, p in dependencies(program) if p is not None), *_recorded(root, engines)]
+    for path in dict.fromkeys(paths):
         try:
-            if listed(ElfImage.from_path(path)) is None or (copy := store.lookup(root, path)) is None:
+            if (copy := store.lookup(root, path)) is None:
                 continue
             m = RewrittenModule.from_path(copy)
-            if m.header_u32(HEADER_JIT) == 0 and m.made != abi.made_by():
+            if m.header_u32(HEADER_JIT) == 0 and m.made != abi.made_by() and listed(ElfImage.from_path(path)) is not None:
                 with Progress().one(path) as stage:
                     store.put(root, path, stage=stage)
                 redone.append(str(path))
@@ -103,14 +124,15 @@ def cmd_jit(args: argparse.Namespace, root: Path) -> int:
             names = args.engines or optin.engines_loaded(program)
             if not names:
                 raise ValueError(
-                    f"{program} loads no JIT engine binCFI supports; name one ({', '.join(ENGINE_BY_NAME)}) "
+                    f"{program} loads no JIT engine binCFI supports; name one ({', '.join(e.name for e in ENGINES if not e.own_program)}) "
                     "if it is loaded with dlopen"
                 )
+            optin.check(program, names)
             engines = sorted(set(engines) | set(names))
         else:
             engines = sorted(set(engines) - set(args.engines)) if args.engines else []
         path = optin.write(root, program, engines)
-        redone = _redo_engine_copies(root, program) if args.action == "enable" else []
+        redone = _redo_engine_copies(root, program, engines) if args.action == "enable" else []
         patched = optin.apply(root, bid)
     except (OSError, UnsupportedBinary, ValueError) as exc:
         print(f"bincfi: {exc}", file=sys.stderr)

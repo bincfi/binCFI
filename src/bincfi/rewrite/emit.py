@@ -479,6 +479,7 @@ class Emitter:
             # argument is an int in %ecx; the flags register is dead at a call or PLT jump.
             self.stats.kinds["ffi_mmap"] += 1
             self.out.append(f"\torl ${MAP_FFI:#x}, %ecx")
+        resolved = jit_emit.resolved(self.jit, insn.addr)
         if kind is BranchKind.IC:
             # The operand is read in the stub, after the call pushed R': %rsp is 8 lower.
             self.stats.kinds["icall"] += 1
@@ -495,11 +496,11 @@ class Emitter:
                 push = f"\tpushq -{k}(%rsp)"
             else:
                 push = f"\tpushq {_branch_operand(insn, 8)}"
-            # In the stub, a callee's first instructions: CFA = %rsp + 8, + 8 while the
-            # target is on the stack (the stubs' FDEs, rewrite/ehframe.py)
-            body = [push, "\t.cfi_def_cfa_offset 16", *self._lookup_call(insn, kind, "icall")]
-            body += ["\tlea 8(%rsp), %rsp", "\t.cfi_def_cfa_offset 8", "\tjmp *-8(%rsp)"]
-            self._call_with_stub(insn, body)
+            self._call_with_stub(insn, self._call_body(insn, kind, push, "icall"))
+            if resolved is not None:
+                self.out.append(f"\tcall {resolved}")
+        elif resolved is not None:
+            self._call_and_return(insn, kind, resolved)
         elif kind is BranchKind.PLT:
             self.stats.kinds["plt"] += 1
             a, fr = insn.addr, self.frames
@@ -516,6 +517,26 @@ class Emitter:
             self.out += [*fr.move(a, 136), *self._lookup_call(insn, kind, routine), *fr.restore(a)]
         else:
             self._unsupported(insn, f"indirect branch of kind {kind.value}")
+
+    def _call_body(self, insn: Insn, kind: BranchKind, push: str, routine: str) -> list[str]:
+        """An indirect call's stub after _call_with_stub: `push` puts the target on the stack.
+        In the stub, a callee's first instructions: CFA = %rsp + 8, + 8 while the target is on
+        the stack (the stubs' FDEs, rewrite/ehframe.py)."""
+        return [push, "\t.cfi_def_cfa_offset 16", *self._lookup_call(insn, kind, routine),
+                "\tlea 8(%rsp), %rsp", "\t.cfi_def_cfa_offset 8", "\tjmp *-8(%rsp)"]
+
+    def _call_and_return(self, insn: Insn, kind: BranchKind, after: str) -> None:
+        """A PLT entry or a tail jump to another module's function, made as a call and a return:
+        `after` runs with the function's result (jit/emit.py resolved). At such a jump %rsp is
+        a callee's at its entry, so 8 bytes keep the stack aligned, and nothing is live below.
+        The function sees the address after the jump as its return address, in this module as
+        the caller's is."""
+        self.stats.kinds["jump_as_call"] += 1
+        a, fr = insn.addr, self.frames
+        self.out += ["\tlea -8(%rsp), %rsp", *fr.save(a), *fr.move(a, 8)]
+        routine = "plt" if kind is BranchKind.PLT else "icall"
+        self._call_with_stub(insn, self._call_body(insn, kind, f"\tpushq {_branch_operand(insn)}", routine))
+        self.out += [f"\tcall {after}", "\tlea 8(%rsp), %rsp", *fr.restore(a), "\tcall __bincfi_ret", *self._site(insn), "\tret"]
 
     def _ret(self, insn: Insn) -> None:
         if insn.mnemonic != "ret":

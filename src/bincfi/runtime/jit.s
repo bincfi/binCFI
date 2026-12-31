@@ -74,6 +74,7 @@
 .macro BINCFI_JIT_ROUTINES
 	BINCFI_SS_HOOK .Lbincfi_jit_zone, 9		# %rdi = R, %rsi = engine
 	BINCFI_SS_HOOK .Lbincfi_jit_moved, 11		# %rdi = R, %rsi = engine
+	BINCFI_SS_HOOK .Lbincfi_jit_resolve, 12		# %rsi = the gate; 8(%rsp) = the result
 
 # The `ret` of a function during which the engine may move the JIT code that called it, and then
 # changes the function's return address to follow the code (jit/core.py Allowed.moved: V8's
@@ -108,6 +109,25 @@ __bincfi_jit_ret:
 	pop	%rax
 	.cfi_adjust_cfa_offset -8
 	jmp	__bincfi_ret
+	.cfi_endproc
+
+# The engine looked a function up by name (jit/core.py Allowed.resolvers: libLLVM's `dlsym`): %rax =
+# its address, for JIT code to call. The loader replaces it by a stub if the function has no
+# entry (op 12 -> runtime/ldso/jit.c jit_resolved). Every other register is preserved.
+	.type	__bincfi_jit_resolved, @function
+__bincfi_jit_resolved:
+	.cfi_startproc
+	push	%rax
+	.cfi_adjust_cfa_offset 8
+	push	%rsi
+	.cfi_adjust_cfa_offset 8
+	lea	__bincfi_jit_gate(%rip), %rsi
+	call	.Lbincfi_jit_resolve
+	pop	%rsi
+	.cfi_adjust_cfa_offset -8
+	pop	%rax
+	.cfi_adjust_cfa_offset -8
+	ret
 	.cfi_endproc
 
 # JIT code called one of its engine's allowed targets T (jit/core.py): the entry over T's

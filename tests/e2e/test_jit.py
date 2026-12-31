@@ -169,6 +169,7 @@ MAIN = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -279,12 +280,23 @@ int main(int argc, char **argv) {
         long s = 0;
         for (int i = 1; i < 64; i += 2) s += pcre2_jit_match_8(c[i], 2);
         printf("%ld\n", s);
-    } else if (!strcmp(mode, "many")) {
+    } else if (!strcmp(mode, "many") || !strcmp(mode, "many-no-memory")) {
+        struct rlimit old, lim;
+        getrlimit(RLIMIT_AS, &old);
         int n = 0;
         for (; n < 2000; n++) {
+            if (mode[4]) { /* room for a zone, not for a larger table */
+                FILE *f = fopen("/proc/self/statm", "r");
+                long pages = 0;
+                if (!f || fscanf(f, "%ld", &pages) != 1) return 9;
+                fclose(f);
+                lim = old, lim.rlim_cur = pages * 4096 + 32768;
+                setrlimit(RLIMIT_AS, &lim);
+            }
             if (!pcre2_jit_compile_8(0, n, 0)) break;
             mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); /* keeps zones apart */
         }
+        setrlimit(RLIMIT_AS, &old);
         printf("refused: %d, then %ld\n", n < 2000, pcre2_jit_match_8(code, 5));
     } else if (!strcmp(mode, "direct-call")) {
         printf("%ld\n", ((long (*)(long))code)(5));
@@ -457,12 +469,14 @@ def test_only_the_verified_site_makes_zones(cfi_runtime, progs, mode, made, refu
 
 
 @needs_gcc
-def test_zones_are_bounded(cfi_runtime, progs):
-    """With the GTT full, a request is refused before it is made, and JIT code made before
-    still runs."""
+def test_many_zones(cfi_runtime, progs):
+    """The GTT grows past its first 512 entries (cases.md JIT-29). Without memory for a larger one,
+    a request is refused before it is made, and JIT code made before still runs."""
     r = run(cfi_runtime, progs["jit"], "many")
+    assert (r.returncode, r.stdout, r.stderr) == (0, b"refused: 0, then 16\n", b""), r
+    r = run(cfi_runtime, progs["jit"], "many-no-memory")
     assert (r.returncode, r.stdout) == (0, b"refused: 1, then 16\n"), r
-    assert b"denied: JIT memory (too many modules and zones)" in r.stderr, r
+    assert b"denied: JIT memory (no memory for the table of modules and zones)" in r.stderr, r
 
 
 @pytest.mark.parametrize(

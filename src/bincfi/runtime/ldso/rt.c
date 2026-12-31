@@ -155,7 +155,7 @@ struct mod {
     u32 kind, mtt_ret, ret_log2, mtt_call, call_log2, hdr, linked, engine;
 };
 
-#define MAXMODS 512
+#define MAXMODS 512 /* the GTT's first size; it grows in a process that makes many zones (grow_mods) */
 #define MAXLOADS 12
 #define MAXFDS 32
 #define MAXPATH 256
@@ -184,7 +184,7 @@ struct state {
     u64 vdso_fn[NVDSO]; /* at offset 16: rt.s reads it (__bincfi_rt_state+16) */
     i32 nvdso, pad0;
     i32 mode, secure, nwarned, pad;
-    struct mod mods[MAXMODS]; /* sorted by lo, disjoint */
+    struct mod mods0[MAXMODS]; /* the GTT until it grows */
     struct fdent fds[MAXFDS];
     u32 warned[256]; /* hashes of the paths already warned about */
     char store[512]; /* store root, empty if none */
@@ -207,6 +207,10 @@ struct state {
     u32 jit_engines;         /* the main program's opt-in (its header's jit_engines): engines */
                              /* whose modules may make and use JIT code in this process */
     u32 jit_noted;           /* jit.c said once that an engine's request was not opted in */
+    u32 jit_main, pad5;      /* the engine the main program is a module of, 0 for none */
+    u64 jit_stubs;           /* the stubs of functions engines looked up by name (jit.c), 0: none */
+    struct mod *mods;        /* the GTT, sorted by lo, disjoint: mods0, or a mapping of its own */
+    i64 capmods;             /* its size in entries */
     i32 logto, pad3;         /* where messages go: LOG_AUTO, LOG_STDERR, LOG_SYSLOG, LOG_FILE (log) */
     char syslog[108];        /* BINCFI_SYSLOG: the syslog socket; empty for /dev/log */
     char sock[108];          /* wait mode: bincfid's socket (BINCFI_SOCKET, $XDG_RUNTIME_DIR/bincfi/bincfid.sock) */
@@ -224,6 +228,7 @@ static int jit_exec_request(struct state *s, i64 nr, i64 a1, i64 a2, i64 a3, i64
 static int zone_cut(struct mod *m, u64 lo, u64 hi, struct mod *right);
 static void jit_gate_miss(u64 r, u64 engine);
 static void jit_moved(u64 r, u64 engine);
+static void jit_resolved(u64 *result, u64 gate);
 static void jit_sigreturn(const struct mod *m, u64 rip, u64 shown);
 static int jit_static(const struct mod *m, u64 a, u64 *lo, u64 *hi);
 static u64 jit_static_dispatch(const struct mod *m, u64 target, i64 cls, u64 caller);
@@ -513,12 +518,18 @@ static int take_lock(void) { return take(update_lock()); }
 
 static void repair_mods(struct state *s);
 
+/* The GTT's own mapping, once it has one: writable during an update only, as the state is. */
+static void protect_mods(const struct state *s, i64 prot) {
+    if (s->mods != s->mods0) sc3(SYS_mprotect, (u64)s->mods, (u64)s->capmods * sizeof(struct mod), prot);
+}
+
 static void begin_update(struct upd *u) {
     u64 all = ~0UL;
     sc4(SYS_rt_sigprocmask, 0 /* SIG_BLOCK */, &all, &u->oldmask, 8);
     int took_over = take_lock();
     sc3(SYS_mprotect, __bincfi_rt_state, STATE_RO, PROT_READ | PROT_WRITE);
     struct state *s = ST();
+    protect_mods(s, PROT_READ | PROT_WRITE);
     /* odd; already odd if the previous owner was interrupted mid-update */
     __atomic_store_n(&s->seq, (s->seq + 1) | 1, __ATOMIC_SEQ_CST);
     if (took_over) repair_mods(s);
@@ -527,6 +538,7 @@ static void begin_update(struct upd *u) {
 static void end_update(struct upd *u) {
     struct state *s = ST();
     __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_SEQ_CST);
+    protect_mods(s, PROT_READ);
     sc3(SYS_mprotect, __bincfi_rt_state, STATE_RO, PROT_READ);
     __atomic_store_n(update_lock(), 0, __ATOMIC_RELEASE);
     sc4(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, &u->oldmask, 0, 8);
@@ -539,6 +551,25 @@ static void remove_range(struct state *s, u64 lo, u64 hi) {
     for (i32 i = 0; i < s->nmods; i++)
         if (!(s->mods[i].lo < hi && lo < s->mods[i].hi)) s->mods[k++] = s->mods[i];
     s->nmods = k;
+}
+
+/* Room for `n` more entries in the GTT, under the update lock: 1, or 0 if there is no memory.
+   A full table moves to a mapping of twice its size. Its old mapping stays: a reader without
+   the lock may still be in it, and tries again when it sees the sequence count change
+   (find_mod). All the old ones together are smaller than the new one. An engine can make a zone
+   for each piece of code it generates (docs/cases.md JIT-29). */
+static int grow_mods(struct state *s, i32 n) {
+    if (s->nmods + n <= s->capmods) return 1;
+    i64 cap = s->capmods * 2;
+    i64 p = sc6(SYS_mmap, 0, (u64)cap * sizeof(struct mod), PROT_READ | PROT_WRITE, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if ((u64)p > (u64)-4096) return 0;
+    struct mod *to = (struct mod *)p;
+    for (i32 i = 0; i < s->nmods; i++) to[i] = s->mods[i];
+    protect_mods(s, PROT_READ);
+    s->capmods = cap;
+    __atomic_store_n(&s->mods, to, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* before any larger count (table) */
+    return 1;
 }
 
 static void add_mod(struct state *s, const struct mod *m) {
@@ -554,7 +585,7 @@ static void add_mod(struct state *s, const struct mod *m) {
         return;
     }
     remove_range(s, m->lo, m->hi); /* a stale entry for the same addresses */
-    if (s->nmods >= MAXMODS) {
+    if (!grow_mods(s, 1)) {
         say("too many modules; not tracked: ", "", "");
         return;
     }
@@ -605,13 +636,22 @@ static int read_end(struct state *s, u32 q) {
     return __atomic_load_n(&s->seq, __ATOMIC_RELAXED) == q;
 }
 
+/* The GTT for a reader without the lock: the count first, then the table. A count from after a
+   move then always comes with the moved table (grow_mods stores the table first), and either
+   table has room for the count read. What is read may still be torn: the sequence count tells. */
+static const struct mod *table(const struct state *s, i32 *n) {
+    *n = __atomic_load_n(&s->nmods, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&s->mods, __ATOMIC_ACQUIRE);
+}
+
 static int find_mod(struct state *s, u64 a, struct mod *out) {
     for (;;) {
         u32 q = read_begin(s);
-        i32 lo = 0, hi = s->nmods, found = 0;
+        i32 lo = 0, hi, found = 0;
+        const struct mod *mods = table(s, &hi);
         while (lo < hi) {
             i32 mid = (lo + hi) / 2;
-            const struct mod *m = &s->mods[mid];
+            const struct mod *m = &mods[mid];
             if (a < m->lo)
                 hi = mid;
             else if (a >= m->hi)
@@ -1074,6 +1114,7 @@ HID i64 rt_openat(i64 dirfd, i64 path, i64 flags, i64 mode) {
         struct upd u;
         begin_update(&u);
         s->jit_engines = e.hdr.jit_engines;
+        s->jit_main = e.hdr.jit_engine;
         end_update(&u);
     }
     e.fd = (i32)fd;
@@ -1507,8 +1548,10 @@ static i32 count_anon(const struct state *s) {
 /* Whether [lo, hi) overlaps a module's own pages (not K_ANON, K_FFI or K_JIT: a zone's
    protection is checked again whenever it gains PROT_EXEC): under the update lock, or ... */
 static int overlaps_locked(const struct state *s, u64 lo, u64 hi) {
-    for (i32 i = 0; i < s->nmods; i++)
-        if (!is_anon(s->mods[i].kind) && s->mods[i].lo < hi && lo < s->mods[i].hi) return 1;
+    i32 n;
+    const struct mod *mods = table(s, &n);
+    for (i32 i = 0; i < n; i++)
+        if (!is_anon(mods[i].kind) && mods[i].lo < hi && lo < mods[i].hi) return 1;
     return 0;
 }
 
@@ -1544,8 +1587,8 @@ static void add_exec_memory(struct state *s, u64 lo, u64 hi) {
 /* munmap, with the K_ANON and K_FFI entries in the range removed under the same lock: another
    thread's mmap can return the range as soon as it is unmapped, and its registration must
    come after the removal, not before. A zone (K_JIT) loses only the unmapped pages: what is
-   left of it on either side stays (with MAXMODS entries already, a right part is lost, and
-   calls into it are violations). */
+   left of it on either side stays (without memory for a larger table, a right part is lost,
+   and calls into it are violations). */
 static void ss_unmapped(u64 lo, u64 hi);
 
 static i64 unmap(struct state *s, u64 lo, u64 len) {
@@ -2259,6 +2302,9 @@ HID void rt_ss_hook(u64 op, u64 a1, u64 a2, u64 *sp) {
     case 11: /* a return address its engine may change (runtime/jit.s) */
         jit_moved(a1, a2);
         break;
+    case 12: /* a function an engine looked up by name (runtime/jit.s): sp[1], its address */
+        jit_resolved(&sp[1], a2);
+        break;
     case 10: /* D7: a stack switch; sp[0] = the value loaded, 128 bytes of red zone above */
         ss_stack((u64)sp + 136, sp[0]);
         break;
@@ -2784,6 +2830,8 @@ HID u64 *rt_init(u64 *sp) {
         else if (a[0] == AT_ENTRY && a[1] == (u64)__bincfi_rt_start) a[1] = (u64)__bincfi_rt_orig_entry;
     }
     s->magic = STATE_MAGIC;
+    s->mods = s->mods0;
+    s->capmods = MAXMODS;
     s->secure = (i32)secure;
     s->mode = MODE_WARN;
     s->log[0] = 0;
@@ -2798,7 +2846,8 @@ HID u64 *rt_init(u64 *sp) {
     s->main[0] = 0;
     s->follow = FOLLOW_ON;
     s->main_pending = s->anon_warned = s->nanon = 0;
-    s->jit_engines = s->jit_noted = 0;
+    s->jit_engines = s->jit_noted = s->jit_main = 0;
+    s->jit_stubs = 0;
     s->nvdso = 0;
     s->vdso_lo = s->vdso_hi = 0;
     s->argv0_slot = 0;
@@ -2909,6 +2958,7 @@ HID u64 *rt_init(u64 *sp) {
                 if (find_mod(s, phdr, &mm) && mm.kind == K_REWRITTEN && mm.hdr) {
                     const struct hdr *mh = (const struct hdr *)(mm.base + mm.hdr);
                     s->jit_engines = mh->jit_engines;
+                    s->jit_main = mh->jit_engine;
                     jit_open(s, mm.base, mh); /* the program may be an engine module itself */
                 }
                 if (find_mod(s, phdr, &mm) && mm.kind == K_ORIGINAL) {

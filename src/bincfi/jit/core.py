@@ -65,6 +65,10 @@ class Allowed:
     # `ret`s of the functions during which the engine may move the JIT code that called them, and
     # then changes their return address (docs/cases.md JIT-26). Every other return is strict.
     moved: tuple[int, ...] = ()
+    # Indirect branches through the module's GOT slot of `dlsym` (lookup_sites): the engine's
+    # lookups by name of functions its JIT code calls. The loader answers a function that has
+    # no entry, in a library outside the engine, with a stub made for it (cases.md JIT-28).
+    resolvers: tuple[int, ...] = ()
 
 
 # An engine's facts: (the module's analysis, its requests of executable memory) -> Allowed;
@@ -83,6 +87,12 @@ class Engine:
     # modules the engine names by other facts than a soname or a program's name (an image ->
     # bool; jit/engines/<engine>.py)
     member: Callable[[object], bool] | None = None
+    # only a program that is itself a module of the engine can be opted in: the engine is one
+    # program's use of a general library, not every use of it (jit/engines/postgres.py)
+    own_program: bool = False
+    # (image) -> whether the program loads this module of the engine with dlopen: its
+    # dependencies do not name it, nor what it loads (jit/cli.py _recorded)
+    plugin: Callable[[object], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +106,7 @@ class JitModule:
     zones: tuple[tuple[int, int], ...] = ()  # static zones [lo, hi): original code run natively in opted-in processes
     islands: tuple[tuple[int, int], ...] = ()  # (T, I): entry T is a 2-byte jmp to I, which holds its jmp rel32
     moved: tuple[int, ...] = ()  # `ret`s whose return address the engine may change (Allowed.moved)
+    resolvers: tuple[int, ...] = ()  # branches to `dlsym` whose answers the loader sees (Allowed.resolvers)
 
     @property
     def opened(self) -> tuple[int, ...]:
@@ -203,6 +214,33 @@ def export(a: Analysis, name: str) -> int | None:
     """The address of a defined dynamic symbol, or None."""
     s = next((s for s in a.image.dynamic_symbols if s.name == name and s.defined), None)
     return s.value if s is not None else None
+
+
+def lookup_sites(a: Analysis, name: str) -> tuple[int, ...]:
+    """Every indirect branch through the module's GOT slot of the imported function `name`: its
+    PLT entry, and calls and jumps through the slot itself (-fno-plt). JitError if there is
+    none, or if the module can call the function in another way: it loads the slot as a value,
+    or takes the PLT entry's address."""
+    slots = {r.offset for r in a.image.relocations if r.symbol is not None and r.symbol.name == name}
+    sites, plt = [], set()
+    insns = a.dis.insns
+    for k, insn in enumerate(insns):
+        if insn.rip_ref not in slots:
+            continue
+        if insn.flow in (Flow.CALL, Flow.JMP) and insn.indirect:
+            sites.append(insn.addr)
+            if insn.flow is Flow.JMP:
+                plt.add(insn.addr)
+                if k and insns[k - 1].mnemonic == "endbr64" and insns[k - 1].end == insn.addr:
+                    plt.add(insns[k - 1].addr)
+        elif insn.addr in a.reachable:
+            raise JitError(f"{insn.addr:#x} reads the address of {name}")
+    if not sites:
+        raise JitError(f"no call to {name}")
+    taken = relocation_code_pointers(a.image) | instruction_code_pointers(a.image, a.dis, a.reachable)[0]
+    if plt & taken:
+        raise JitError(f"the module takes the address of {name}'s PLT entry {min(plt & taken):#x}")
+    return tuple(sites)
 
 
 def found(requests: list[ExecRequest]) -> str:
@@ -389,6 +427,8 @@ def plan_entries(a: Analysis, allowed: Allowed) -> EntryPlan:
     is then no engine module: JIT code would fault there). Every member of A must be a
     code-pointer constant or an exported function."""
     if not allowed.functions and not allowed.labels:
+        if allowed.resolvers:  # a module that only makes the memory and looks functions up
+            return EntryPlan((), (), (), (), ())
         raise JitError("no allowed target")
     base = a.targets.of_class(TargetClass.CK) | set(exported_functions(a))
     outside = [t for t in (*allowed.functions, *allowed.labels) if t not in base]

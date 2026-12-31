@@ -9,7 +9,8 @@
 - a gate stub per function entry T: `call __bincfi_jit_gate; nopl T; jmp T'`; a label entry
   L jumps straight to L' (a jump makes no frame: nothing to check or push);
 - the JIT record, module-relative:
-     0  u32 flags            (bit 0: the engine's memory may be writable and executable)
+     0  u32 flags            (bit 0: the engine's memory may be writable and executable;
+                             bit 1: only in a program that is itself a module of the engine)
      4  u32 req, req_size    ({u32 return address}: the engine's verified allocation calls)
     12  u32 ent, ent_size    ({u32 address, u32 where its entry goes}, sorted: a function
                              entry's gate stub, a label entry's translation; 0 for a
@@ -34,6 +35,7 @@ HEADER_JIT = 144  # the JIT fields' offset in the binCFI header (rewrite/emit.py
 HEADER_JIT_ENGINES = HEADER_JIT + 4  # the program's opt-in word (jit/optin.py)
 RECORD_SIZE = 28
 RECORD_RWX = 1
+RECORD_OWN_PROGRAM = 2
 
 
 def gate_symbol(t: int) -> str:
@@ -91,6 +93,13 @@ def ret_routine(jm: JitModule | None, a: int) -> str | None:
     return "__bincfi_jit_ret" if jm is not None and a in jm.moved else None
 
 
+def resolved(jm: JitModule | None, a: int) -> str | None:
+    """The routine that passes the result of the branch at a to the loader, if it is one of the
+    engine's lookups by name (Allowed.resolvers): called with the result in %rax, which it may
+    change; every other register is preserved."""
+    return "__bincfi_jit_resolved" if jm is not None and a in jm.resolvers else None
+
+
 def untabled(jm: JitModule | None) -> tuple[tuple[int, int], ...]:
     """Ranges whose targets stay out of the copy's RET and CALL tables: an engine module's
     static zones. A lookup into one then misses the tables and takes the zone's path (in an
@@ -106,7 +115,7 @@ def tables(jm: JitModule | None) -> list[str]:
     out = [
         "\t.balign 4",
         "__bincfi_jitrec:",
-        f"\t.long {RECORD_RWX if jm.engine.rwx else 0}",
+        f"\t.long {(RECORD_RWX if jm.engine.rwx else 0) | (RECORD_OWN_PROGRAM if jm.engine.own_program else 0)}",
         "\t.long __bincfi_jitreq-__bincfi_base, __bincfi_jitreq_end-__bincfi_jitreq",
         "\t.long __bincfi_jitent-__bincfi_base, __bincfi_jitent_end-__bincfi_jitent",
         "\t.long __bincfi_jitzone-__bincfi_base, __bincfi_jitzone_end-__bincfi_jitzone",
