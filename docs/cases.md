@@ -3686,6 +3686,37 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   a fork).
 - **Commit:** the commit "PostgreSQL's LLVM JIT".
 
+### JIT-30 V8 finds pkey_mprotect by name and calls it through a variable
+- **Transfer:** none: a request of executable memory (`pkey_calls` in jit/engines/v8.py).
+- **Where:** Node 18 and 20, on CPUs with memory protection keys (common on Intel servers).
+  Found by the evaluation's `node/wasm`, which failed on an Intel runner and passes on runners
+  without keys. Node 22 and later call it through the PLT, and Node gives V8 no key to use.
+- **Shape:** V8 looks up the five `pkey_*` functions with `dlsym`, keeps each result in a variable,
+  and makes the memory of WebAssembly code executable with `call *variable(%rip)` (Ubuntu 24.04,
+  Amazon Linux), or by loading the variable into a register some branches before `call *%reg`
+  (nodejs.org, openSUSE, Rocky; Debian 13 with two calls).
+- **Symptom:** "denied: executable memory outside any module", and the process aborts ("Cannot make
+  pre-reserved region writable", "Commit wasm code space") at the first WebAssembly module. Node 18's
+  own `fetch()` uses one.
+- **Fix:** the rewriter proves, from the code, that (1) one `dlsym` call has the constant name
+  "pkey_mprotect"; (2) its result goes to one variable, zero in the file; (3) nothing else writes the
+  variable or takes its address; (4) the target of a call is that variable's value on every path to
+  it. Such calls join the engine's allocation sites. The loader and its check are unchanged.
+- **Why not simply allow it:** with PROT_EXEC it is an `mprotect`, and any code could use it. Why no
+  Node version is checked: distributions patch and rebuild Node; the code itself is the evidence.
+- **When a fact fails,** only these calls stay refused, as before, and the rewrite summary says
+  which fact and what it costs. The rest of the engine does not depend on them, so a build that works
+  on CPUs without keys keeps working. A call that gets the value in a way the proof does not follow
+  (as an argument, or through memory) is refused at run time.
+- **What it gives up:** the variable is writable, so someone who can write memory chooses what the
+  call reaches, among the functions any indirect call may reach. The call's arguments are as open to
+  them as those of V8's `mprotect` calls, which were sites already.
+- **Test:** `test_v8::test_pkey_mprotect_looked_up_by_name` (each shape),
+  `test_pkey_mprotect_not_proved` (each fact missing), `test_jit_v8::test_opted_in_program_runs_the_blob[pkey]`,
+  `test_pkey_mprotect_reaches_the_kernel`, `test_pkey_mprotect_from_elsewhere` (the same request by the
+  program, by another call of libnode, in a program not opted in: refused).
+- **Commit:** the commit "V8's pkey_mprotect calls are allocation sites (Node 18 and 20)".
+
 ## Open cases and explained residue
 
 - **A function placed right after a call to a noreturn function is a return target.** In

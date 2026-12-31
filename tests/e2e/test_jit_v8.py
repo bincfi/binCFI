@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """V8 (Node.js 18 and later), whole process in deny mode (jit/engines/v8.py; docs/design.md
-"JIT engines"; docs/cases.md JIT-7, JIT-16, JIT-17, JIT-26).
+"JIT engines"; docs/cases.md JIT-7, JIT-16, JIT-17, JIT-26, JIT-30).
 
 A stand-in libnode.so.109 passes the real engine's fact checks: V8's exported blob accessors
 (the blob's address and its size, as Node 20 and later compile them), an embedded blob in its
@@ -8,7 +8,8 @@ text without FDE whose builtins it calls at addresses it computes from offsets, 
 calling a function the module takes the address of, RWX memory from an mmap (V8's code
 space), and a SIGSEGV handler that sends a load trapping in the blob or in JIT code to a
 landing builtin, as V8's WebAssembly trap handler does, and CheckStackGuardState, whose return
-address V8 changes when it moved the regular expression's code that called it. The program using it is opted in to
+address V8 changes when it moved the regular expression's code that called it, and pkey_mprotect
+looked up with dlsym and called through a variable, as Node 18 and 20 do. The program using it is opted in to
 the v8 engine; a twin built from the same source with another build-id is not.
 """
 
@@ -27,6 +28,8 @@ from bincfi.jit import optin
 
 LIBNODE = r"""
 #define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -119,7 +122,39 @@ static void on_segv(int sig, siginfo_t *si, void *ctx) {
     ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] = (greg_t)builtin(B_LANDING);
 }
 
+/* WebAssembly's code space on a CPU with protection keys, in Node 18 and 20: pkey_mprotect, looked
+   up by name once and called through a variable */
+typedef int (*pkey_fn)(void *, size_t, int, int);
+static pkey_fn pkey_var;
+__attribute__((noinline)) void pkey_init(void) {
+    void *f = dlsym(RTLD_DEFAULT, "pkey_mprotect");
+    if (f) pkey_var = (pkey_fn)f;
+}
+static __attribute__((noinline)) int set_permissions(void *p, size_t n, int perm, int key) {
+    if (!pkey_var) __builtin_trap();
+    int prot = perm == 3 ? PROT_READ | PROT_WRITE | PROT_EXEC : PROT_NONE;
+    int r = pkey_var(p, n, prot, key);
+    return r ? -errno : 0;
+}
+/* the same request by another call of this module, through a pointer it is given */
+__attribute__((noinline)) int pkey_other(pkey_fn f, void *p) {
+    int r = f(p, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, -1);
+    return r ? -errno : 0;
+}
+
+/* 6 if the code space is made and its code runs, else -errno. Key -1: glibc makes it an mprotect,
+   which works on any CPU; key 0 is the system call itself, which fails without protection keys */
+static long wasm(int key) {
+    unsigned char *code = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(code, "\x48\x8d\x47\x01\xc3", 5); /* lea 1(%rdi), %rax; ret */
+    pkey_init();
+    int r = set_permissions(code, 4096, 3, key);
+    return r ? r : ((long (*)(long))code)(5);
+}
+
 long node_run(const char *mode) {
+    if (!strcmp(mode, "pkey")) return wasm(-1);
+    if (!strcmp(mode, "pkey-0")) return wasm(0);
     long (*entry)(long (*)(long), long) = builtin(B_ENTRY);
     if (!strcmp(mode, "call")) return entry(rt_twice, 20);
     struct sigaction sa;
@@ -153,13 +188,28 @@ long node_run(const char *mode) {
 """
 
 MAIN = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
 long node_run(const char *mode);
+typedef int (*pkey_fn)(void *, size_t, int, int);
+int pkey_other(pkey_fn f, void *p);
 #ifdef PLAIN
 __attribute__((used)) static const char variant[] = "plain";
 #endif
 int main(int argc, char **argv) {
-    printf("%ld\n", node_run(argc > 1 ? argv[1] : "call"));
+    const char *mode = argc > 1 ? argv[1] : "call";
+    if (!strncmp(mode, "other", 5)) {
+        pkey_fn f = (pkey_fn)dlsym(RTLD_DEFAULT, "pkey_mprotect");
+        void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int r = strcmp(mode, "other-program") ? pkey_other(f, p) : f(p, 4096, PROT_READ | PROT_EXEC, -1) ? -errno : 0;
+        printf("%d\n", r);
+        return 0;
+    }
+    printf("%ld\n", node_run(mode));
     return 0;
 }
 """
@@ -178,11 +228,11 @@ def node(cfi_runtime, tmp_path_factory):
     (d / "libnode.c").write_text(LIBNODE)
     (d / "main.c").write_text(MAIN)
     lib = d / "libnode.so.109"
-    subprocess.run(["gcc", "-O2", "-fPIC", "-shared", "-Wl,-soname,libnode.so.109", "-o", lib, d / "libnode.c"], check=True)
+    subprocess.run(["gcc", "-O2", "-fPIC", "-shared", "-Wl,-soname,libnode.so.109", "-o", lib, d / "libnode.c", "-ldl"], check=True)
     out = {"dir": d, "lib": lib}
     for name, extra in (("node", []), ("plain", ["-DPLAIN"])):
         out[name] = d / name
-        subprocess.run(["gcc", "-O2", *extra, "-o", out[name], d / "main.c", lib, f"-Wl,-rpath,{d}"], check=True)
+        subprocess.run(["gcc", "-O2", *extra, "-o", out[name], d / "main.c", lib, f"-Wl,-rpath,{d}", "-ldl"], check=True)
         cfi_runtime.put_dependencies(out[name])
         cfi_runtime.put(out[name])
     assert ElfImage.from_path(out["node"]).build_id != ElfImage.from_path(out["plain"]).build_id
@@ -207,7 +257,7 @@ def test_stand_in_is_the_engine(node):
 
     a = analyze(ElfImage.from_path(node["lib"]))
     jm, report = jit.identify(a)
-    assert jm is not None and jm.engine.name == "v8" and len(jm.requesters) == 1, report
+    assert jm is not None and jm.engine.name == "v8" and len(jm.requesters) == 2, report  # mmap, pkey_mprotect
     blob = next(s for s in a.image.static_symbols if s.name == "v8_blob").value
     end = next(s for s in a.image.static_symbols if s.name == "v8_blob_end").value
     assert jm.zones == ((blob, end),), report
@@ -215,6 +265,7 @@ def test_stand_in_is_the_engine(node):
     guard = next(s for s in a.image.dynamic_symbols if "CheckStackGuardState" in s.name)
     assert len(jm.moved) == 1 and guard.value < jm.moved[0] < guard.value + guard.size, report
     assert "1 return may follow moved JIT code" in report
+    assert "2 allocation sites; 1 of them pkey_mprotect, looked up by name" in report
 
 
 def table_keys(copy) -> set[int]:
@@ -252,6 +303,7 @@ def test_no_table_leads_into_the_blob(cfi_runtime, node):
         ("jit", b"6\n"),  # module -> JIT code -> blob
         ("trap", b"-7\n"),  # a load in the blob traps; the handler resumes at the blob's landing pad (V8 12)
         ("jit-trap", b"-7\n"),  # a load in JIT code traps; the same landing pad
+        ("pkey", b"6\n"),  # code in memory that pkey_mprotect, found by name, made executable (Node 18 and 20)
         ("moved", b"6000\n"),  # JIT code moved while CheckStackGuardState ran: its return address follows
     ],
 )
@@ -261,6 +313,27 @@ def test_opted_in_program_runs_the_blob(cfi_runtime, node, mode, expected):
     assert (native.returncode, native.stdout) == (0, expected), native
     r = run(cfi_runtime, node["node"], mode)
     assert (r.returncode, r.stdout, r.stderr) == (0, expected, b""), r
+
+
+@needs_gcc
+def test_pkey_mprotect_reaches_the_kernel(cfi_runtime, node):
+    """docs/cases.md JIT-30: V8's request goes to the kernel, whose answer depends on the CPU: the code
+    runs where it has protection keys, EINVAL elsewhere. A refusal by binCFI would be EACCES."""
+    native = subprocess.run([node["node"], "pkey-0"], capture_output=True, timeout=60)
+    assert (native.returncode, native.stdout) in ((0, b"6\n"), (0, b"-22\n")), native
+    r = run(cfi_runtime, node["node"], "pkey-0")
+    assert (r.returncode, r.stdout, r.stderr) == (0, native.stdout, b""), r
+
+
+@pytest.mark.parametrize("prog, mode", [("node", "other-program"), ("node", "other-call"), ("plain", "pkey")])
+@needs_gcc
+def test_pkey_mprotect_from_elsewhere(cfi_runtime, node, prog, mode):
+    """docs/cases.md JIT-30: only V8's own call is an allocation site. The same request stays
+    refused from the program, from another call in libnode, and in a program not opted in."""
+    native = subprocess.run([node[prog], mode], capture_output=True, timeout=60)
+    assert (native.returncode, native.stdout) == (0, b"6\n" if mode == "pkey" else b"0\n"), native
+    r = run(cfi_runtime, node[prog], mode)
+    assert (r.returncode, r.stdout) == (0, b"-13\n") and b"denied: executable memory outside any module" in r.stderr, r
 
 
 @needs_gcc
