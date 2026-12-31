@@ -3687,7 +3687,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Commit:** the commit "PostgreSQL's LLVM JIT".
 
 ### JIT-30 V8 finds pkey_mprotect by name and calls it through a variable
-- **Transfer:** none: a request of executable memory (`pkey_calls` in jit/engines/v8.py).
+- **Transfer:** none: a request of executable memory (`pkey_calls` in jit/engines/v8_pkey.py).
 - **Where:** Node 18 and 20, on CPUs with memory protection keys (common on Intel servers).
   Found by the evaluation's `node/wasm`, which failed on an Intel runner and passes on runners
   without keys. Node 22 and later call it through the PLT, and Node gives V8 no key to use.
@@ -3711,7 +3711,7 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **What it gives up:** the variable is writable, so someone who can write memory chooses what the
   call reaches, among the functions any indirect call may reach. The call's arguments are as open to
   them as those of V8's `mprotect` calls, which were sites already.
-- **Test:** `test_v8::test_pkey_mprotect_looked_up_by_name` (each shape),
+- **Test:** `test_v8_pkey::test_pkey_mprotect_looked_up_by_name` (each shape),
   `test_pkey_mprotect_not_proved` (each fact missing), `test_jit_v8::test_opted_in_program_runs_the_blob[pkey]`,
   `test_pkey_mprotect_reaches_the_kernel`, `test_pkey_mprotect_from_elsewhere` (the same request by the
   program, by another call of libnode, in a program not opted in: refused).
