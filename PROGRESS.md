@@ -276,6 +276,8 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
 
 ## In Progress
 
+- Preparing v0.4.0 for PyPI and GitHub Releases. See [release notes](docs/releases/0.4.0.md) for M6 and upgrades. Publication is separate from merging the release PR.
+
 - **M5e part 1** (branch `m5e-glibc-matrix` from main `c4705ac`, committed 2026-12-23, PR against main; plan: the plan file's M5e section, to become docs/compat.md): binCFI on every glibc from 2.28 (the floor) to 2.44 (current).
   - **Harness:** `scripts/roots.py` (fetch/list/venv/run/pytest): official distro images pulled with a stdlib OCI client into `~/.cache/bincfi/roots`, toolchain installed inside (an LD_PRELOAD shim ignores chown errors for RPM: only uid 0 is mapped). binCFI itself runs inside each root (`unshare` + chroot, the repository and a portable uv Python 3.12 venv bind-mounted; deviation from the plan's host-side `--root`, which is dropped). The corpus is built by each root's compilers into `NAME.work/corpus-build`. `scripts/anchor_report.py`: the M5d anchors P1–P12 per glibc/libgcc, static.
   - **Tier 1, 13 roots fetched:** rocky8, ubuntu20.04, debian11, rocky9, al2023, ubuntu22.04, debian12, leap15.6, ubuntu24.04, rocky10, debian13, ubuntu26.04, fedora45 (glibc 2.28 to 2.44; GCC 7.5 to 16.2).

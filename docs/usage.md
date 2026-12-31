@@ -297,6 +297,7 @@ Without a system log (a minimal container), warnings on a non-terminal are dropp
 
 ### Rewriting on demand: `wait` mode and `bincfid`
 
+Wait mode requires the binCFI loader from 0.4.0 or later. If upgrading from 0.3.0, reinstall the loader first (section 2).
 In `wait` mode a program runs protected without a prewarm. When a module it loads has no copy in the store, the loader
 asks `bincfid`, a service of your own user, to rewrite it, and the process waits until the copy is ready. Copies go into
 the store, so each module is rewritten once: the next run, and every other program using it, finds it there and never
@@ -552,7 +553,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `bincfi prewarm PROG... [--manifest NAME\|FILE] [-n] [--children] [--exclude GLOB] [--no-discover] [--refresh] [-j N] [-q\|-v]` | Rewrite programs and every library they load into the store, predicted from their strings, directories and manifests; with `--children`, also the programs they may start. |
 | `bincfi prewarm --trace -- CMD [ARGS]` | Run a command once, unprotected, and rewrite everything its processes loaded. |
 | `bincfi run PROG [ARGS]` | Run an installed program or a `#!` script with store copies. |
-| `bincfi audit PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
+| `bincfi audit [--loader PATH] PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi store ls\|verify\|gc\|forget\|refresh` | List the store, check its copies, remove what is no longer needed, forget a module, rewrite upgraded originals (section 8). |
 | `bincfi daemon run\|start\|stop\|status\|log\|enable\|disable` | The rewriting service of `wait` mode (section 5). |

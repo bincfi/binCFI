@@ -14,7 +14,7 @@ or `sudo dnf install gcc binutils` on Fedora.
 
 ## Install the command
 
-For a release published to PyPI, choose **one** of these commands.
+To install from PyPI, choose **one** of these commands.
 
 ```bash
 uv tool install --python 3.12 bincfi
@@ -59,12 +59,13 @@ interpreter name. Use an executable filesystem if your system mounts `/tmp` with
 )
 ```
 
-The first command runs from the prewarmed store. The daemon rewrites `echo` on demand.
+The `true` program runs from the prewarmed store. The daemon rewrites `echo` on demand.
 The subshell stops the daemon on exit. You can remove the printed temporary directory
 afterward. For regular use, see the [user guide](https://bincfi.dev/usage/) for installing
 a shared loader, managing the service, upgrades and removal.
 
 To update the CLI, use `uv tool upgrade bincfi`, `pipx upgrade bincfi` or
 `python -m pip install --upgrade bincfi` in the same environment. Rebuild your loader after
-a binCFI or glibc update and restart any running binCFI service. Stop the service before
+a binCFI or glibc update and restart any running binCFI service. The 0.3.0 loader predates
+wait mode. See the [0.4.0 upgrade instructions](https://bincfi.dev/releases/0.4.0/). Stop the service before
 uninstalling the CLI with the corresponding package manager.
