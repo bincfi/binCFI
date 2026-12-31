@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+import capstone
+import elftools
 import pytest
 
 from bincfi import system
@@ -28,6 +30,15 @@ bincfi:x:5109:5109::/nonexistent:/usr/sbin/nologin
 """
 
 
+def system_python() -> str:
+    """A python3 of root's that can run binCFI: not uv's, which is in the user's home."""
+    for p in ("/usr/bin/python3", "/usr/bin/python3.12", "/usr/bin/python3.13", "/usr/bin/python3.14"):
+        if os.path.exists(p) and subprocess.run([p, "-c", "import sys, venv; sys.exit(sys.version_info < (3, 12))"],
+                                                capture_output=True).returncode == 0:
+            return p
+    pytest.skip("needs the system's python3, 3.12 or later, with venv")
+
+
 class Box:
     """The namespace. `root(...)` and `user(uid, ...)` run a command in it."""
 
@@ -40,11 +51,10 @@ class Box:
     def open(self) -> None:
         w = self.work
         site = w / "venv"
-        subprocess.run([sys.executable, "-m", "venv", "--without-pip", "--copies", site], check=True)
+        subprocess.run([system_python(), "-m", "venv", "--without-pip", "--copies", site], check=True)
         packages = next(site.glob("lib/python3*/site-packages"))
-        here = next(Path(sys.prefix).glob("lib/python3*/site-packages"))
-        for name in ("capstone", "elftools"):
-            shutil.copytree(here / name, packages / name)
+        for module in (capstone, elftools):
+            shutil.copytree(Path(module.__file__).parent, packages / module.__name__)
         shutil.copytree(REPO / "src" / "bincfi", packages / "bincfi", ignore=shutil.ignore_patterns("__pycache__"))
         (site / "bin" / "bincfi").write_text(f"#!{OPT}/bin/python3\nimport sys\nfrom bincfi.cli import main\nsys.exit(main())\n")
         (site / "bin" / "bincfi").chmod(0o755)

@@ -2165,6 +2165,18 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
     journald (`journalctl -t binCFI`).
 - **Commit:** (this change).
 
+### LDR-30 A server that becomes another user before it loads a module (Varnish's VCL)
+- **Where:** `varnishd` run as root with `-j unix,user=vcache` (Ubuntu's unit), wait mode; any server that switches user.
+- **Shape:** a forked process calls `close_range(3, ~0)`, `setuid(108)`, `dlopen("vgc.so")`. The module was compiled a
+  moment before, so no prewarm has it.
+- **Symptom:** `denied: not instrumented: .../vgc.so (bincfid unavailable...)`: root's `bincfid` and the loader accepted
+  their own uid only (issue #34).
+- **Fix:** the system service (docs/design.md): one `bincfid` for every user, and a tree of the store per uid.
+- **Justification:** a uid's tree is used only when the real, effective and saved uids are one. `varnishd` itself is
+  0/107/0 or 0/108/0 for moments and can become root again, so it gets prewarmed copies only.
+- **Test:** `tests/sysd/test_system.py::test_switched_server_loads_a_new_module`,
+  `::test_effective_uid_alone_gets_only_shared_copies`; `tests/sysd/test_units.py::test_varnish_as_packaged`.
+
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)

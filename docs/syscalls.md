@@ -105,7 +105,8 @@ miss, a stale or refused store file, or a child without a copy; a store hit make
 | recovery | A broken connection, 30 s without a message, or `FAIL STOPPED`: look in the store again; while the module's lock (`<store>/tmp/lock/<build-id>`) is held, `openat` it and try `flock(LOCK_SH\|LOCK_NB)` each second (`nanosleep`); then one new `connect`. `BINCFI_WAIT_TIMEOUT` bounds the whole wait (`clock_gettime(CLOCK_MONOTONIC)`). |
 | progress | `write` to fd 2 only if it is a terminal (`ioctl(2, TCGETS)` when the wait begins, LDR-29), after 1 s of waiting, and only when the text changes; erased at the end. |
 | `static_main`, `exec_follow` | A main program or a child without a copy (`X_MISS`, `X_NOCOPY`) is asked for (`MAIN`, `EXEC`) the same way. A child gets `--bincfi-wait SOCKET` after `--bincfi-store STORE`; `rt_init` takes it off the argument vector (ignored under `AT_SECURE`). |
-| `rt_init` | Only in wait mode: the socket (`$BINCFI_SOCKET`, else `<runtime dir>/bincfi/bincfid.sock`, the runtime directory being `$XDG_RUNTIME_DIR` or `/run/user/UID` if it exists: `faccessat`; else `<store>/tmp/bincfid.sock`). Under `AT_SECURE` the environment is ignored, so a set-id process is never in wait mode. |
+| `rt_init` | Only in wait mode: the socket (`$BINCFI_SOCKET`, else `<runtime dir>/bincfi/bincfid.sock`, the runtime directory being `$XDG_RUNTIME_DIR` or `/run/user/UID` if it exists: `faccessat`; else `<store>/tmp/bincfid.sock`). With the system store: `/run/bincfi/bincfid.sock`. Under `AT_SECURE` the environment is ignored, so a set-id process is never in wait mode. |
+| The system store (`BINCFI_STORE=system`) | `getresuid` at each miss of the shared tree: the uid's own tree is searched, and `bincfid` asked, only if the three uids are equal. The service's `SO_PEERCRED` uid must be 0. |
 
 `exec_follow`'s request runs in `vfork` and `posix_spawn` children: `wait_copy` writes no state
 and uses under 2 KB of stack (measured: 1,888 bytes), well within the deepest existing path.
@@ -265,4 +266,4 @@ An attacker in a protected process has a memory-write primitive and can make CFI
 - **ptrace** from a child, after `prctl(PR_SET_PTRACER)`.
 - **warn mode:** uninstrumented modules and executable memory are let-through zones, so the guarantees hold only in `deny` (since format 6 such a process also faults at the first transfer between original and rewritten code).
 - **`mprotect(PROT_EXEC)` on a rewritten module's own original pages** is passed through (§5): it would make the original code executable again.
-- **The store is writable by the user's own uid,** so a forged copy planted there affects later `dlopen`s and later processes. This is for the M6 design to settle.
+- **The store is writable by the user's own uid,** so a forged copy planted there affects later `dlopen`s and later processes. Closed in the system store, whose copies are root's and are made by root's `bincfid` (design.md, "The system service").
