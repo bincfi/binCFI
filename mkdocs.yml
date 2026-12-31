@@ -27,10 +27,18 @@ theme:
       scheme: slate
       toggle: {icon: material/weather-sunny, name: Light mode}
 
+extra_css:
+  - assets/deploy.css
+
 nav:
   - Home: index.md
-  - Installation: installation.md
-  - Docker: docker.md
+  - Deployment:
+      - Overview: deploy/index.md
+      - Install with Python: installation.md
+      - Harden a Docker image: docker.md
+      - Integrate a Dockerfile: deploy/dockerfile.md
+      - Cloud service recipes: deploy/services.md
+      - Troubleshooting: deploy/troubleshooting.md
   - User guide: usage.md
   - JIT engines: jit-status.md
   - Release notes:
@@ -48,6 +56,8 @@ markdown_extensions:
   - tables
   - toc:
       permalink: true
+  - pymdownx.tabbed:
+      alternate_style: true
   - pymdownx.highlight
   - pymdownx.superfences
 
