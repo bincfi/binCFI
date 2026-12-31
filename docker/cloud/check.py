@@ -11,7 +11,7 @@ from pathlib import Path
 
 from bincfi import store
 
-service, mode = sys.argv[1:]
+service, mode = sys.argv[1:3]
 port = {"nginx": 8080, "redis": 6379, "valkey": 6379, "memcached": 11211}[service]
 
 
@@ -107,6 +107,9 @@ def memcached():
 
 
 retry(ready)
+if len(sys.argv) == 4:
+    # Measure from before docker run to the first successful connection.
+    print((time.time_ns() - int(sys.argv[3])) // 1_000_000)
 if service == "nginx":
     nginx()
 else:
