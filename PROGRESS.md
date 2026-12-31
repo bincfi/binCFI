@@ -276,7 +276,7 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
 
 ## In Progress
 
-- Docker toolkit (Phase B). The template uses the application image loader and binCFI 0.4.0 from PyPI. See [Docker](docs/docker.md) for the single-UID wait profile, read-only deny profile and offline tests. GHCR publication is a separate manual action after review.
+- Docker toolkit (Phase B). The template uses the application image loader and binCFI 0.4.0 from PyPI. See [Docker](docs/docker.md) for the single-UID wait profile, read-only deny profile and offline tests. GHCR publication is a separate manual action after review. The cloud target list follows bincfi-eval. Docker checks compare NGINX, Valkey, Redis and Memcached on Ubuntu 24.04 with their original behavior and verify executable mappings.
 
 - Preparing v0.4.0 for PyPI and GitHub Releases. See [release notes](docs/releases/0.4.0.md) for M6 and upgrades. Publication is separate from merging the release PR.
 

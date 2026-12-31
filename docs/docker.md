@@ -5,7 +5,61 @@ uses the application's own dynamic loader and libraries. It builds a separate im
 and keeps the original image available for rollback. This is an experimental
 integration for native x86-64 Linux, glibc and a single runtime UID.
 
-## Try it locally
+## Run a cloud service
+
+The [cloud group in bincfi-eval](https://github.com/bincfi/bincfi-eval/blob/main/lib/cover.sh)
+defines the deployment targets. The [service Dockerfile](https://github.com/bincfi/binCFI/blob/main/docker/cloud/Dockerfile)
+uses Ubuntu 24.04 packages like the evaluation suite. Each image contains a
+single server, its dependencies and the toolkit. Start with NGINX on a native
+x86-64 Linux Docker host. From the repository root, run
+
+```bash
+docker build -t bincfi-toolkit:phase-b docker
+docker build --build-arg SERVICE=nginx -t bincfi-cloud:nginx docker/cloud
+docker run --rm --cap-drop ALL -p 127.0.0.1:8080:8080 bincfi-cloud:nginx
+```
+
+From another terminal, `curl http://127.0.0.1:8080/` should print
+`Hello from binCFI`. Stop the container with Ctrl+C. The example runs the
+NGINX master and worker under the same non-root UID.
+
+For the cache services, set `SERVICE` to `valkey`, `redis` or `memcached`.
+These examples use container loopback, with no persistent storage or external
+access. Use the tests below to exercise them without exposing a port.
+
+```bash
+bash docker/cloud/test.sh                    # all four
+bash docker/cloud/test.sh redis memcached    # a subset
+```
+
+The tests run each service with its original loader and again with the
+binCFI launcher. The client runs inside the container with networking
+disabled except for loopback. It checks responses and inspects the live
+server's executable file mappings. Protected runs must use the binCFI
+loader and the store copies of the service and libc. The check rejects other
+file-backed executable code outside the store and repeats on NGINX's new worker
+after a reload.
+
+| Tier 1 service | Docker checks adapted from the [coverage scenarios](https://github.com/bincfi/bincfi-eval/tree/main/cover) |
+| --- | --- |
+| NGINX | Static file, byte range, conditional GET, worker replacement on reload |
+| Valkey and Redis | Data operations, Lua and a transaction |
+| Memcached | Text protocol storage, arithmetic, retrieval and deletion |
+
+These are selected container checks. The full evaluation suite covers 98
+scenarios across 17 applications. Remaining Docker targets follow its tiers.
+
+| Priority | Remaining targets | Configuration to preserve from the evaluation |
+| --- | --- | --- |
+| Tier 1 | HAProxy, Apache with PHP-FPM, WordPress | Explicit JIT opt-ins for the engines in use, PHP extensions and worker lifecycle |
+| Tier 1 | PostgreSQL, MySQL, MariaDB | Separate database images, initialization, persistent data, restore and restart tests. PostgreSQL uses `jit=off` |
+| Tier 2 | Node.js, Python web service (`pyapp`) | V8 opt-in for Node.js, FastAPI with Uvicorn workers for Python |
+| Tier 2 | OpenSSH, BIND 9, Unbound, Squid, ImageMagick | Helpers, reloads, protocol clients and loadable modules |
+
+The evaluation group excludes Varnish and FFmpeg. A passing distribution
+package does not certify a different upstream image or a different configuration.
+
+## Toolkit checks
 
 Run from the repository root on a Docker host. The build downloads binCFI 0.4.0
 from PyPI. You only need Docker on the host.

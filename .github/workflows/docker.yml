@@ -24,6 +24,8 @@ jobs:
           persist-credentials: false
       - name: Build toolkit and test wait and deny offline
         run: bash docker/test.sh
+      - name: Compare cloud services before and after rewriting
+        run: bash docker/cloud/test.sh
       - name: Save the tested toolkit
         if: inputs.publish && github.ref == 'refs/heads/main'
         run: docker save bincfi-toolkit:phase-b -o toolkit.tar
