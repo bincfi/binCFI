@@ -8,8 +8,9 @@ environment and runs the private-loader example. Pull requests run those checks 
 
 Use a verified account with two-factor authentication on each index. The two sites
 have separate accounts. Create the GitHub environments below in the repository
-settings. Limit `pypi` to release tags matching `v*` and require a maintainer's approval.
-Limit `testpypi` to `main`.
+settings. For `pypi`, select **Selected branches and tags**, add a deployment rule
+with **Ref type** set to **Tag** and pattern `v*`, and require a maintainer's approval.
+A **Branch** rule alone will block release tags. Limit `testpypi` to the **Branch** `main`.
 
 | Index | GitHub owner | Repository | Workflow filename | Environment |
 | --- | --- | --- | --- | --- |
@@ -23,8 +24,7 @@ project. A pending publisher does not reserve the name. No PyPI token goes in Gi
 
 ## Releasing
 
-1. Choose a fresh version. The GitHub release v0.3.0 predates wait mode. Use a new
-   version for the first PyPI release. Update `pyproject.toml`, `src/bincfi/__init__.py`,
+1. Choose a fresh version. Update `pyproject.toml`, `src/bincfi/__init__.py`,
    `CITATION.cff` and the release status in the README and website. Run `uv lock`.
 2. Check the release PR. To reproduce its package checks in a clean checkout on
    x86-64 Linux with Python 3.12, GCC and binutils, run the commands below. The

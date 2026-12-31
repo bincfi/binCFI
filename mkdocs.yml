@@ -32,6 +32,8 @@ nav:
   - Installation: installation.md
   - User guide: usage.md
   - JIT engines: jit-status.md
+  - Release notes:
+      - "0.4.0": releases/0.4.0.md
   - Compatibility: compat.md
   - System calls: syscalls.md
   - Interface versions: abi.md
