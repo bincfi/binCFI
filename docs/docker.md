@@ -1,16 +1,26 @@
 # Protect an application with Docker
 
-The [Dockerfile template](https://github.com/bincfi/binCFI/blob/main/docker/Dockerfile.example)
-uses the application's own dynamic loader and libraries. It builds a separate image
+The binCFI Docker CLI uses the application's own dynamic loader and libraries. It builds a separate image
 and keeps the original image available for rollback. This is an experimental
 integration for native x86-64 Linux, glibc and a single runtime UID.
 
 ## Harden an existing image
 
 Use the Docker CLI with a local daemon that can build and run Linux amd64 images.
-The host needs the binCFI package with the Docker commands. For this development
-version, run `uv sync --locked` and `source .venv/bin/activate` in the checkout.
-The published 0.4.0 wheel supplies the in-image rewriter only.
+The host needs Git and [uv](https://docs.astral.sh/uv/). Install the CLI from
+the repository for these commands. The published 0.4.0 wheel supplies the
+in-image rewriter and lacks the Docker subcommand.
+
+```bash
+git clone https://github.com/bincfi/binCFI
+cd binCFI
+uv sync --locked
+source .venv/bin/activate
+bincfi docker --help
+```
+
+You should see both `generate` and `harden`. If either is missing,
+[check which installation is active](deploy/troubleshooting.md).
 
 For a first test, build a small application image and give its protected copy
 a separate tag.
@@ -67,7 +77,7 @@ Omit `-o` to print to stdout. An existing output file is never overwritten.
 Both commands accept the same mode, prewarm and toolkit options. The default
 Dockerfile embeds the toolkit build from the package and downloads its
 dependencies during construction. To reuse a local build, pass
-`--toolkit bincfi-toolkit:phase-b` after building the toolkit below.
+`--toolkit bincfi-toolkit:phase-b` after [building the toolkit](deploy/dockerfile.md#toolkit-checks).
 Use an immutable application reference or regenerate the file whenever the
 source tag changes. The startup metadata comes from the inspected image.
 
@@ -78,134 +88,32 @@ Use wait for script entrypoints and for programs looked up through PATH.
 Both modes require an image with a startup command, glibc and `/bin/sh`.
 Images with ONBUILD triggers or volumes overlapping binCFI paths are rejected.
 
+## Roll back
+
+Keep the source image and its configuration. In the example, run
+`docker run --rm --network none myapp:original` to return to the unmodified
+application. For a service, restore the original image digest and deployment
+settings together. A rollback of the image does not revert persistent data.
+
 ## Run a cloud service
 
-The [cloud group in bincfi-eval](https://github.com/bincfi/bincfi-eval/blob/main/lib/cover.sh)
-defines the deployment targets. The [service Dockerfile](https://github.com/bincfi/binCFI/blob/main/docker/cloud/Dockerfile)
-uses Ubuntu 24.04 packages like the evaluation suite. Each image contains a
-single server, its dependencies and the toolkit. Start with NGINX on a native
-x86-64 Linux Docker host. From the repository root, run
-
-```bash
-docker build -t bincfi-toolkit:phase-b docker
-docker build --build-arg SERVICE=nginx -t bincfi-cloud:nginx docker/cloud
-docker run --rm --cap-drop ALL -p 127.0.0.1:8080:8080 bincfi-cloud:nginx
-```
-
-From another terminal, `curl http://127.0.0.1:8080/` should print
-`Hello from binCFI`. Stop the container with Ctrl+C. The example runs the
-NGINX master and worker under the same non-root UID.
-
-For the cache services, set `SERVICE` to `valkey`, `redis` or `memcached`.
-These examples use container loopback, with no persistent storage or external
-access. Use the tests below to exercise them without exposing a port.
-
-```bash
-bash docker/cloud/test.sh                    # all four
-bash docker/cloud/test.sh redis memcached    # a subset
-```
-
-The tests run each service with its original loader and again with the
-binCFI launcher. The client runs inside the container with networking
-disabled except for loopback. It checks responses and inspects the live
-server's executable file mappings. Protected runs must use the binCFI
-loader and the store copies of the service and libc. The check rejects other
-file-backed executable code outside the store and repeats on NGINX's new worker
-after a reload.
-
-| Tier 1 service | Docker checks adapted from the [coverage scenarios](https://github.com/bincfi/bincfi-eval/tree/main/cover) |
-| --- | --- |
-| NGINX | Static file, byte range, conditional GET, worker replacement on reload |
-| Valkey and Redis | Data operations, Lua and a transaction |
-| Memcached | Text protocol storage, arithmetic, retrieval and deletion |
-
-These are selected container checks. The full evaluation suite covers 98
-scenarios across 17 applications. Remaining Docker targets follow its tiers.
-
-| Priority | Remaining targets | Configuration to preserve from the evaluation |
-| --- | --- | --- |
-| Tier 1 | HAProxy, Apache with PHP-FPM, WordPress | Explicit JIT opt-ins for the engines in use, PHP extensions and worker lifecycle |
-| Tier 1 | PostgreSQL, MySQL, MariaDB | Separate database images, initialization, persistent data, restore and restart tests. PostgreSQL uses `jit=off` |
-| Tier 2 | Node.js, Python web service (`pyapp`) | V8 opt-in for Node.js, FastAPI with Uvicorn workers for Python |
-| Tier 2 | OpenSSH, BIND 9, Unbound, Squid, ImageMagick | Helpers, reloads, protocol clients and loadable modules |
-
-The evaluation group excludes Varnish and FFmpeg. A passing distribution
-package does not certify a different upstream image or a different configuration.
+[Compare the original and protected loaders](deploy/services.md) with NGINX,
+Redis, Valkey and Memcached. The examples use Ubuntu packages from the evaluation suite.
 
 ## Toolkit checks
 
-Run from the repository root on a Docker host. The build downloads binCFI 0.4.0
-from PyPI. You only need Docker on the host.
-
-```bash
-docker build -t bincfi-toolkit:phase-b docker
-docker build -f docker/Dockerfile.example -t myapp:wait docker
-docker run --rm --network none myapp:wait
-docker run --rm --network none myapp:wait /usr/bin/printf '<%s>\n' 'two words'
-```
-
-The first run prints `Hello from binCFI`. The build prepared `echo` and its
-dependencies. The second run needs `printf`, so the per-user service rewrites
-it inside the container while the program waits. No registry access is needed
-after building. Service startup messages go to stderr.
-
-For a fixed workload, build the smaller **deny** target.
-
-```bash
-docker build -f docker/Dockerfile.example --target deny -t myapp:deny docker
-docker run --rm --read-only --network none myapp:deny
-docker run --rm --read-only --network none myapp:deny /usr/bin/printf hello
-```
-
-The last command should fail with exit code 127 because the store lacks
-`printf`. The deny stage omits the toolkit and daemon. It accepts an absolute
-path to a prepared ELF executable followed by its arguments.
+[Run the offline wait and deny checks](deploy/dockerfile.md#toolkit-checks)
+to see how each mode handles a missing executable.
 
 ## Adapt your Dockerfile
 
-1. Start with the template. Use `--build-arg APP=myapp:original` for an existing
-   local image, or name the final stage of your own Dockerfile `app` and add
-   the template's toolkit stage and the stages after `app`. Finish installing
-   packages before preparing binCFI. Rebuild after any change to glibc or the app.
-2. Set `PROGRAM` to the executable to prewarm. For multiple programs, replace
-   the preparation line with, for example,
-   `RUN /opt/bincfi/prepare /bin/sh /usr/local/bin/start /usr/local/bin/server`.
-   Preparation uses `--no-discover` for a compact store. Add explicit plugins
-   with `--manifest FILE`. Exercise all required paths before choosing deny.
-3. Set the numeric UID and GID in both `USER` lines and in the wait stage's
-   `COPY --chown`. The example uses `65534:65534`. Only the store needs to
-   belong to the runtime user. Reserve `/opt/bincfi`, `/var/lib/bincfi` and
-   `/lib64/ld-bincfi64.so.2` for binCFI.
-4. Explicitly set the startup command. `PROGRAM` selects build inputs only.
-   For example, if the app uses `ENTRYPOINT ["/app/server"]` and
-   `CMD ["--port", "8080"]`, use the following in the wait stage to
-   keep runtime argument overrides working.
-
-   ```dockerfile
-   ENTRYPOINT ["/opt/bincfi/tini", "--", "/opt/bincfi/launch", "/app/server"]
-   CMD ["--port", "8080"]
-   ```
-
-   For deny, use `ENTRYPOINT ["/lib64/ld-bincfi64.so.2", "/app/server"]`
-   and the same `CMD`. An entrypoint override bypasses these wrappers.
-   Health checks and commands started with `docker exec` need separate coverage.
+[Follow the multi-stage template](deploy/dockerfile.md#adapt-your-dockerfile)
+to control the user, store ownership and application startup command.
 
 ### Python example
 
-Use a glibc Python image as the app and override the example command at runtime.
-
-```bash
-docker build -f docker/Dockerfile.example -t python-cfi \
-    --build-arg APP=python:3.12-slim-bookworm \
-    --build-arg PROGRAM=/usr/local/bin/python3 docker
-docker run --rm --network none python-cfi python3 -S -c 'import math; print(math.sqrt(49))'
-```
-
-The application uses its own interpreter. The toolkit has a private Python,
-binCFI, an assembler and the compiler components for binCFI's runtime. Its
-library search path applies only to the tools. The application keeps its own
-glibc. For the full offline tests, including extension loading and SIGTERM
-handling, run `bash docker/test.sh` from the repository root.
+[Run Python with a dynamically loaded extension](deploy/dockerfile.md#python-example)
+to test a module that first appears at runtime.
 
 ## Runtime limits
 

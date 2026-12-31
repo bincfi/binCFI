@@ -5,6 +5,10 @@ libraries and dynamic loader. It keeps the originals intact. This is a research 
 evaluation. Review the [security limits](https://github.com/bincfi/binCFI/blob/main/SECURITY.md)
 before use.
 
+This page runs a Linux program directly on your host. To work with a container,
+see [Harden a Docker image](https://bincfi.dev/docker/). The Docker commands
+require a newer checkout than the 0.4.0 package.
+
 ## Requirements
 
 Use x86-64 Linux with glibc 2.28 or later, Python 3.12 or later, GCC and GNU binutils 2.30
@@ -59,7 +63,8 @@ interpreter name. Use an executable filesystem if your system mounts `/tmp` with
 )
 ```
 
-The `true` program runs from the prewarmed store. The daemon rewrites `echo` on demand.
+Look for `instrumented` next to `true` and `libc.so.6`, then `Hello from binCFI`
+and a verification report ending in `0 bad`. The `true` program runs from the prewarmed store. The daemon rewrites `echo` on demand.
 The subshell stops the daemon on exit. You can remove the printed temporary directory
 afterward. For regular use, see the [user guide](https://bincfi.dev/usage/) for installing
 a shared loader, managing the service, upgrades and removal.

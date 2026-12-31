@@ -276,6 +276,7 @@ _Last updated: 2026-12-30 (computed code pointers, M7-2 and M7-3: jump tables wh
 
 ## In Progress
 
+- Deployment docs (Phase C.5). [Deployment](docs/deploy/index.md) links the PyPI, CLI and Dockerfile paths. Four Ubuntu service recipes include measured startup and size examples, live mapping checks and troubleshooting.
 - Docker CLI (Phase C). `bincfi docker generate` and `harden` wrap the inspected image startup command. The wheel includes the toolkit recipe and scripts. See [Docker](docs/docker.md) and `docker/test-cli.sh`.
 - Docker toolkit (Phase B). The template uses the application image loader and binCFI 0.4.0 from PyPI. See [Docker](docs/docker.md) for the single-UID wait profile, read-only deny profile and offline tests. GHCR publication is a separate manual action after review. The cloud target list follows bincfi-eval. Docker checks compare NGINX, Valkey, Redis and Memcached on Ubuntu 24.04 with their original behavior and verify executable mappings.
 

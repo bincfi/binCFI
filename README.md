@@ -7,6 +7,8 @@
 Control-flow integrity (CFI) for **x86-64 ELF** binaries, PIE and non-PIE, added by
 **static binary rewriting**. No source code or debug information is needed.
 
+[![Deploy binCFI](docs/assets/deploy.svg)](https://bincfi.dev/deploy/)
+
 This is a clean, from-scratch implementation of BinCFI (Mingwei Zhang and R. Sekar,
 "Control Flow Integrity for COTS Binaries", USENIX Security 2013). The original
 supported only 32-bit x86. This version targets current x86-64 Linux systems
