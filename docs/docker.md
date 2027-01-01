@@ -1,5 +1,7 @@
 # Protect an application with Docker
 
+To skip the local build, [choose one of 17 public GHCR images](deploy/catalog/index.md).
+
 The binCFI Docker CLI uses the application's own dynamic loader and libraries. It builds a separate image
 and keeps the original image available for rollback. This is an experimental
 integration for native x86-64 Linux, glibc and a single runtime UID.

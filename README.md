@@ -82,6 +82,7 @@ The full guide covers protecting installed programs without copies, deny mode, r
 ## Documentation
 
 - [docs/usage.md](docs/usage.md): **how to use binCFI end to end**.
+- [17 public Docker images](https://bincfi.dev/deploy/catalog/) are available for Linux amd64 with prewarm + deny. Try `docker pull ghcr.io/bincfi/redis`.
 - [Docker](docs/docker.md) explains how to protect an existing image with `bincfi docker harden` or generate a Dockerfile for review.
 - [docs/design.md](docs/design.md): the design and milestones.
 - [docs/syscalls.md](docs/syscalls.md): every system call binCFI handles, what it leaves alone, and the known gaps.
