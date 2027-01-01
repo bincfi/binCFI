@@ -67,6 +67,8 @@ def identify(a) -> tuple[JitModule | None, str | None]:
     n = len(functions) + len(labels)
     sites = f"{len(jm.requesters)} allocation site{'s' if len(jm.requesters) != 1 else ''}"
     line = f"{engine.name} engine: {n} entries on {len(jm.pages)} pages, {sites}"
+    for note in allowed.notes:
+        line += f"; {note}"
     if labels:
         line += f"; {len(functions)} functions, {len(labels)} labels"
     if forwarded:

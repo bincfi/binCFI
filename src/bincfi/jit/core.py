@@ -69,6 +69,7 @@ class Allowed:
     # lookups by name of functions its JIT code calls. The loader answers a function that has
     # no entry, in a library outside the engine, with a stub made for it (cases.md JIT-28).
     resolvers: tuple[int, ...] = ()
+    notes: tuple[str, ...] = ()  # more about the allocation calls, for the rewrite summary
 
 
 # An engine's facts: (the module's analysis, its requests of executable memory) -> Allowed;
@@ -133,7 +134,7 @@ def _requester_slots(a: Analysis) -> dict[int, str]:
     }
 
 
-def _plt_entries(a: Analysis, slots: dict[int, str]) -> dict[int, str]:
+def plt_entries(a: Analysis, slots: dict[int, str]) -> dict[int, str]:
     """PLT entries that jump through those slots: the `jmp *slot(%rip)`, and an `endbr64`
     right before it (.plt.sec)."""
     out: dict[int, str] = {}
@@ -171,7 +172,7 @@ def exec_requests(a: Analysis) -> list[ExecRequest]:
     """Calls and jumps to the mmap family (PLT or GOT) and raw `syscall`s 9, 10 and 329 whose
     protection (%edx) is a constant with PROT_EXEC or is computed."""
     slots = _requester_slots(a)
-    plt = _plt_entries(a, slots)
+    plt = plt_entries(a, slots)
     landing = set(a.targets.classes)
     landing.update(i.target for i in a.dis.insns if i.target is not None)
     out = []

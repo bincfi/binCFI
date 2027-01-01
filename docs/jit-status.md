@@ -2,7 +2,7 @@
 
 Status of PHP 8 (opcache's JIT) and Node.js (V8) as of 2026-12-26, and of PostgreSQL's LLVM JIT as
 of 2026-12-30, under binCFI. How each engine works is in design.md ("JIT engines", v2 Phases 2 and 3,
-and v3); its special cases are in cases.md (JIT-1 to JIT-29). Every gap below is either a **known gap** (it does not work, or it weakens the
+and v3); its special cases are in cases.md (JIT-1 to JIT-30). Every gap below is either a **known gap** (it does not work, or it weakens the
 policy) or **not measured** (expected to work by design, never run). No engine is "fully
 supported" until both lists are empty or each item has been decided.
 

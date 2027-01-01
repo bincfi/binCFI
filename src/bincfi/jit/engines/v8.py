@@ -30,7 +30,8 @@ builds). Its facts (docs/design.md "JIT engines" v2):
     exports: unlike PHP's extensions, no module hands libnode's exports to V8 (docs/cases.md
     JIT-16). Not its code-pointer labels: V8's code reaches C++ by calling functions only
     (JIT-25);
-  - the one function whose return address V8 changes, by name, and its returns (JIT-26).
+  - the one function whose return address V8 changes, by name, and its returns (JIT-26);
+  - `pkey_mprotect`, one more allocation site in Node 18 and 20: engines/v8_pkey.py (JIT-30).
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from bincfi.analysis.targets import TargetClass
 from bincfi.disasm import Flow
 from bincfi.disasm.insn import TERMINATORS
 from bincfi.jit.core import Allowed, ExecRequest, JitError, taken_functions
+from bincfi.jit.engines.v8_pkey import PkeyError, pkey_calls
 
 V8_BLOB_CODE = "_ZN2v88internal23DefaultEmbeddedBlobCodeEv"  # v8::internal::DefaultEmbeddedBlobCode()
 V8_BLOB_CODE_SIZE = "_ZN2v88internal27DefaultEmbeddedBlobCodeSizeEv"  # v8::internal::DefaultEmbeddedBlobCodeSize()
@@ -266,6 +268,13 @@ def facts(a: Analysis, requests: list[ExecRequest]) -> Allowed:
         # none in Node 18 to 22, whose builtins reach C++ through external references)
         raise JitError(f"the V8 blob branches directly to {blob.exits[0]:#x} outside it ({len(blob.exits)} target(s))")
     outside = lambda ts: tuple(t for t in ts if not blob.start <= t < blob.end)  # noqa: E731
-    requesters = tuple(sorted({r.ret for r in requests if r.ret is not None}))
+    requesters, notes = {r.ret for r in requests if r.ret is not None}, ()
+    try:
+        if pkey := pkey_calls(a):
+            requesters |= set(pkey)
+            notes = (f"{len(pkey)} of them pkey_mprotect, looked up by name",)
+    except PkeyError as e:
+        # only those calls stay refused: V8 makes them where the CPU has protection keys
+        notes = (f"pkey_mprotect, looked up by name, stays denied ({e}): WebAssembly fails on CPUs with protection keys",)
     functions = outside(taken_functions(a))
-    return Allowed(requesters, functions, zones=((blob.start, blob.end),), moved=moving_returns(a, functions))
+    return Allowed(tuple(sorted(requesters)), functions, zones=((blob.start, blob.end),), moved=moving_returns(a, functions), notes=notes)
