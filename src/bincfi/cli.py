@@ -809,13 +809,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# The commands of the form ACTION [FILE...], and their options that take a value.
+_ACTION_COMMANDS = ("jit", "override", "store")
+_VALUE_OPTIONS = ("--loader", "--reason", "--store")
+
+
+def _options_first(argv: list[str]) -> list[str]:
+    """`argv` with the options of an ACTION [FILE...] command moved before the action.
+
+    argparse of Python 3.12.0-3.12.6 (Ubuntu 24.04's is 3.12.3) and 3.13.0 takes the optional
+    files of `store put --store DIR FILE` as absent when an option follows the action, and then
+    refuses FILE as unrecognized (issue #38). Options first parse in every version.
+    """
+    if argv[:1] not in ([c] for c in _ACTION_COMMANDS):
+        return argv
+    options, positionals, rest = [], [], iter(argv[1:])
+    for arg in rest:
+        if arg == "--":
+            positionals += [arg, *rest]
+        elif not arg.startswith("-") or arg == "-":
+            positionals.append(arg)
+        else:
+            options.append(arg)
+            # argparse accepts abbreviations too (--sto DIR)
+            if arg.startswith("--") and any(o.startswith(arg) for o in _VALUE_OPTIONS):
+                value = next(rest, None)
+                if value is None:
+                    return argv  # argparse says what is missing
+                options.append(value)
+    return [argv[0], *options, *positionals]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else list(argv)
-    # argparse before 3.12.7 takes no option between an action and its files (issue #38), and
-    # `store put --system FILE` is how one writes it: moved before the action.
-    if argv[:1] in (["store"], ["jit"], ["override"]) and "--system" in argv:
-        argv = [argv[0], "--system", *(a for a in argv[1:] if a != "--system")]
+    argv = _options_first(argv)
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()

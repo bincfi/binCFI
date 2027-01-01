@@ -34,6 +34,10 @@ jobs:
         run: uv sync --locked
       - name: Ruff (rules in pyproject.toml)
         run: uv run ruff check --output-format github
+      - name: The command line on Ubuntu 24.04's own Python (3.12.3; issue 38, an argparse bug fixed in 3.12.7)
+        run: |
+          /usr/bin/python3.12 -V
+          uv run --isolated --locked --python /usr/bin/python3.12 pytest -q tests/unit/test_cli.py
       - name: SPDX lines (CLAUDE.md conventions; the embedded runtime is 0BSD)
         run: |
           status=0
