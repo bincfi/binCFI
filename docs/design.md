@@ -226,7 +226,7 @@ pool, and the store layout of "Deployment" kept, with `meta/`, `failed/` and `tm
 11. **Trust:**
    - Both sides accept only the same uid, so a malicious request can at worst affect processes that already run with that user's rights.
    - Workers have resource limits and a clean environment. Hostile ELF input is a robustness problem; the ELF reader gets fuzzed in M7.
-   - A system-wide root service for all users would need real sandboxing, and is out of scope for Phase 1.
+   - A system-wide root service for all users needs more than this: see "The system service" (done 2026-12-31).
 12. **The loader itself:** the instrumented ld.so can't be requested *through* ld.so. `bincfi run`, and exec-following in M5, first make sure the store's ld.so exists, by asking the service or rewriting it directly.
 13. **Keeping the loader current across glibc upgrades.** Done without the service (see "Known gaps", staleness): an apt hook run as root reinstalls the loader when the system ld.so changes, and the loader reports itself stale at start-up. The service is per-user (item 11) and cannot write `/lib64`; its part is the stores: after an upgrade, the new libc and the other upgraded libraries are store misses, which `wait` mode (or a prewarm, or `bincfi watch`) fills.
 
@@ -710,6 +710,69 @@ D1's deny and transparency; exec'd children; a static program; the service kille
 and a service of another user; a setgid program making no request; the default socket; a systemd restart, opt-in with
 `BINCFI_TEST_SYSTEMD=1`). `uv run pytest --apps --wait tests/apps` runs the app suite from an empty store in wait mode.
 
+### The system service: one `bincfid` for every user (done 2026-12-31)
+*As built. The plan, with the user's decisions, is ~/bincfi-system/plan.md (approved 2026-12-31).*
+
+**Why.** Many servers start as root and then become another user. A process that has switched cannot use root's
+per-user `bincfid`: both sides accept their own uid only. Ubuntu's Varnish test-loads each compiled VCL in a process that
+closes every descriptor, calls `setuid(vcache)`, and only then `dlopen`s `vgc.so` (issue #34). The system service is opt-in
+(`bincfi daemon enable --system`, `BINCFI_STORE=system`); the per-user one is unchanged.
+
+**The store** is a set of trees, each with the usual layout:
+```
+/var/lib/bincfi/store/root/     prewarmed copies: everyone reads it
+/var/lib/bincfi/store/uid/N/    copies made at run time for uid N (0 included): only N reads it
+```
+
+**Decisions (user, 2026-12-31)**
+- **`bincfid` never writes the shared tree,** not even for root. A root server may load a plugin from a directory someone
+  else can write; with glibc's build-id in it, its copy would be glibc to every user, and `bincfid` the confused deputy.
+  Root's run-time copies go to `uid/0`.
+- **The loader searches the shared tree, then its uid's,** then asks the service. It uses a uid's tree only when the
+  real, effective and saved uids are one. `varnishd` is 0/107/0 for moments: with the effective uid alone it would load
+  user 107's code and could then become root with it. Such a process has the shared tree only. The uids are read
+  (`getresuid`) at each miss of the shared tree, never remembered.
+- **`DynamicUser=` services** have the shared tree only: systemd gives their uids to one service after another.
+
+**Rules**
+1. The requester's uid is the kernel's (`SO_PEERCRED`: the effective uid at `connect`; one connection per request).
+2. Only a file nobody but root can change gets a copy in the shared tree. `store.put` opens the file once and both
+   checks and reads it on that one descriptor (`system.open_shareable`, `why_not_shared_fd`): the file (its `fstat`) and
+   every directory above the real path of the inode it pins (`/proc/self/fd`) must be root's and not writable by others
+   — not a sticky directory, where a user can mount a FUSE file system that says what it likes about owners. One open
+   for the check and the read means no symlink flip or rename can swap the file between them (cases.md LDR-31). The
+   path-based `why_not_shared` stays as an advisory early refusal; `prewarm` uses it to leave others' files out, and
+   does not even read them.
+3. Root handles no user's file. Reads, `fstat` and even `close` of a FUSE file wait for its user's server. The service
+   peeks at a request, which leaves the descriptor in the kernel's queue, and the rewriter, already the user, takes it.
+4. A job is a **publisher** (root: holds the lock, copies the result into the tree, records it, parses short JSON lines
+   only) and a **rewriter** (the requester's uid; no groups, no new privileges, a scratch directory of its own). One
+   service account for all would let whoever breaks into the rewriter reach other users' jobs. Root's requests use the
+   account `bincfi`, one at a time for that reason.
+5. Jobs, failures and hits are per (uid, build-id). Overrides and JIT opt-ins come from the shared tree (the admin's).
+6. Copies belong to root; a uid's tree is 0700 with an ACL entry that lets the uid read. The shared tree's lock files are
+   root's alone: `flock` needs no write permission, so a reader could hold one and stop every prewarm.
+7. `daemon enable --system` and the service refuse an installation someone other than root can change.
+8. Per user: 2 rewrites at once, 32 running or queued, 1024 connections, 2 GiB of copies (the oldest go first: Varnish
+   makes a module at each configuration change, so refusing would stop it some day). Users take turns.
+9. No prefetch: the names would come from the user's file.
+
+**Changed from the plan:** `prewarm --system` rewrites as root, not through an account, because rule 2 leaves it files
+only root can change; and a full tree drops its oldest copies instead of refusing.
+
+**Limits.** A module first loaded after a `chroot` (neither store nor socket is there), or by a service whose sandbox
+forbids `AF_UNIX`, is denied unless prewarmed. An AppArmor or SELinux profile must allow the store and the socket. The
+socket must not be given to a container: its root looks like the machine's. Two processes of one uid with different
+capabilities share a tree.
+
+**Pieces:** `src/bincfi/system.py` (the trees, who may write what), `daemon/system.py` (the service and a job's two
+processes), `daemon/systemd/system/` (the units), rt.c `store_kind`, `sys_uid`, `tree_dir`, `store_open`.
+
+**Tests:** `tests/sysd/test_system.py`, as root in a mount namespace of its own (needs `sudo -n`; the machine is not
+changed): servers that switch in every way, whose tree a copy goes to, fakes, a stalled FUSE file, held locks, a rewriter
+taken over, the service killed and restarted. `tests/sysd/test_units.py`: the units and Ubuntu's Varnish under a real
+systemd (CI only: it changes the machine).
+
 ### M7: Hardening and evaluation
 1. **Self-protection** (from the M5 review, 2026-12-19; deferred to M7 by the user because it is independent of M5). The current gaps are listed in docs/syscalls.md §9.
    - **Threat model.** The attacker has a memory-write primitive and makes CFI-compliant transfers with chosen arguments. Exported functions (`mprotect`, `madvise`, `open`, `syscall`) are in every CALL table, and call-preceded gadget chains reach them (Göktaş et al., "Out of Control", 2014, against BinCFI). Such an attacker must not be able to change what binCFI's checks rely on. The guarantee is for **deny mode**: in warn mode, uninstrumented modules and executable memory are let-through zones (since format 6, a process that uses them faults at the first transfer back into rewritten code).
@@ -744,7 +807,7 @@ and a service of another user; a setgid program making no request; the default s
      - `rt_dispatch`'s stack copy of the GTT entry (it could be rewritten in assembly, registers only);
      - the state area writable for every thread during an update (could be closed by writing through `/proc/self/mem`, or with PKU);
      - ptrace from a child after `PR_SET_PTRACER`;
-     - the store writable by the user's uid (M6 design: uid separation).
+     - the store writable by the user's uid (closed for the system store: "The system service").
    - **Open decisions:**
      - D1, when (now M7);
      - D2, tamper response: abort in every mode (recommended) or `EACCES`;

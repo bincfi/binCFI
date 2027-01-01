@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from bincfi import abi, store
+from bincfi import abi, store, system
 from bincfi import discover as discover_mod
 from bincfi.elf import ElfImage, UnsupportedBinary
 from bincfi.progress import SILENT, TICK, WEIGHT_BASE, Progress
@@ -241,6 +241,8 @@ def untrusted_paths(*roots: Path, limit: int = 5) -> list[str]:
     bad: list[str] = []
 
     def check(p: Path) -> None:
+        if str(p) in bad:
+            return
         try:
             st = p.lstat()
         except OSError:
@@ -551,6 +553,7 @@ def prewarm_modules(
     children: bool = False,
     left_out: dict[str, str] | None = None,
     untraced: dict[str, str] | None = None,
+    refused: dict[str, str] | None = None,
 ) -> list[tuple[str, Path | None]]:
     """The programs, the modules each needs (`ld.so --list`), the manifest's modules and
     theirs: (name, path or None if not found), without repeats. A `#!` script stands for the
@@ -566,7 +569,9 @@ def prewarm_modules(
     DEP-7). `skip`: globs matched against a module's name, path and realpath: such a module
     is left out, and so is what only it would bring in. `memory`: what discovery read in
     modules before (discover.Memory). `untraced` is filled with realpath -> error for each module
-    whose needs the loader could not list; without it, that raises TraceError.
+    whose needs the loader could not list; without it, that raises TraceError. `refused`, for
+    the shared system store: filled with realpath -> why for each module someone other than root
+    can change (system.why_not_shared); it is not even read.
 
     A needed name that the search path does not resolve is satisfied by a module of the set
     whose soname it is (DEP-4): the loader takes an already loaded object with that soname, so
@@ -581,9 +586,18 @@ def prewarm_modules(
     def skipped(name: str, path: Path | None, key: str) -> bool:
         return any(fnmatch.fnmatchcase(t, pat) for pat in skip for t in (name, str(path), key))
 
+    def refuse(path: Path) -> bool:
+        if refused is None:
+            return False
+        if (key := os.path.realpath(path)) not in out and key not in refused and (why := system.why_not_shared(key)):
+            refused[key] = why
+        return key in refused
+
     def add(top: Path, why: str | None = None) -> list[Path]:
         """`top` and what it needs; returns the paths new to the set."""
         new = []
+        if top.exists() and refuse(top):
+            return new
         if skip and skipped(top.name, top, os.path.realpath(top)):
             return new
         needs = []
@@ -596,7 +610,7 @@ def prewarm_modules(
                 untraced[os.path.realpath(top)] = str(exc)
         for name, path in [(top.name, top if top.exists() else None), *needs]:
             key = os.path.realpath(path) if path is not None else f"?{name}"
-            if key in out or (skip and skipped(name, path, key)):
+            if key in out or (skip and skipped(name, path, key)) or (path is not None and refuse(path)):
                 continue
             out[key] = (name, path)
             if why is not None:
@@ -630,6 +644,8 @@ def prewarm_modules(
                 what = "Finding libraries and programs" if children else "Finding libraries"
                 display.finding(what, f"{len(out)} found", f"scanning {os.path.basename(real)}")
                 for cand, why in disc.module_candidates(path, real in named, memory):
+                    if refuse(cand):
+                        continue
                     if not children and (key := os.path.realpath(cand)) not in out and disc.is_program(key):
                         if not (skip and skipped(cand.name, cand, key)):
                             programs_left.setdefault(key, (str(cand), why))
@@ -964,12 +980,13 @@ def prewarm(
     excluded = {os.path.realpath(p) for p in exclude}
     found: dict[str, str] = {}
     untraced: dict[str, str] = {}
+    refused: dict[str, str] | None = {} if system.is_shared(root) else None
     memory = discover_mod.Memory(store.discovery_path(root) if discover else None)
     try:
         with display.ticking():
             modules = prewarm_modules(
                 programs, manifest, discover=discover, found=found, extra=extra, skip=skip, display=display, memory=memory,
-                children=children, left_out=left_out, untraced=untraced,
+                children=children, left_out=left_out, untraced=untraced, refused=refused,
             )
     finally:  # stopped half-way too: what was read stays read
         if root.is_dir() or not dry_run:
@@ -1007,6 +1024,8 @@ def prewarm(
     for real, error in untraced.items():
         if real not in failed:
             entries.append(PrewarmEntry(os.path.basename(real), Path(real), "failed", error=error, found=found.get(real, "")))
+    for real, why in (refused or {}).items():
+        entries.append(PrewarmEntry(os.path.basename(real), Path(real), "failed", error=f"not for the shared store: {why}"))
     for e in entries:
         if progress and (e.status != "rewritten" or dry_run):
             progress(e)

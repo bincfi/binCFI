@@ -142,6 +142,26 @@ jobs:
       - name: Copies of two revisions together
         run: uv run scripts/cross_version.py --base "origin/${{ github.base_ref }}"
 
+  system-service:
+    # Root's bincfid under the runner's own systemd, and Ubuntu's Varnish as packaged (issue
+    # #34). It changes the machine, so it is a job of its own. Most of it is rewriting gcc.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System packages
+        run: |
+          sudo apt-get update -q -o Acquire::Retries=3
+          sudo apt-get install -y -q $APT_OPTS gcc g++ binutils libc6-dev make curl varnish python3-venv
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: The units, and Varnish
+        env:
+          BINCFI_TEST_SYSTEM_UNITS: 1
+        run: uv run pytest tests/sysd/test_units.py -ra -s --durations=0
+
   apps:
     # A subset of the app suite (tests/apps), 8 of its 15 scenarios C++: 141 modules to rewrite
     # instead of 560. All 35 scenarios run weekly (extended.yml).

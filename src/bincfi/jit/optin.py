@@ -73,11 +73,13 @@ def records(root: str | os.PathLike) -> dict[str, list[str]]:
     return out
 
 
-def word(root: str | os.PathLike, build_id: str) -> int:
+def word(root: str | os.PathLike, build_id: str, trusted=None) -> int:
     """The header word for the copy of `build_id`: the engines of every opted-in program that
     is this file now (two paths with one build-id share a store copy)."""
     w = 0
     for program, engines in records(root).items():
+        if trusted is not None and not trusted(program):  # root's bincfid opens nothing others can change
+            continue
         try:
             same = ElfImage.from_path(program).build_id == build_id
         except (OSError, ValueError):

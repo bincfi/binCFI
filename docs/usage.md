@@ -366,6 +366,48 @@ for 30 seconds is given up sooner).
 others, made for this loader, and of the module it opened. It talks only to a service running as your own user, and
 the service only to processes of your user. Set-id programs ignore the environment, so they never use `wait` mode.
 
+### One service for every user (servers that switch user)
+
+The service above is your own: it serves only your processes. A server that starts as root and then becomes another user
+(Varnish, for example) needs the system service: one `bincfid`, run by root, that serves every user. binCFI must be
+installed where only root can change it (section 2 shows `/opt/bincfi`).
+
+```bash
+sudo /opt/bincfi/bin/bincfi install-loader                      # the loader must be from this version
+sudo /opt/bincfi/bin/bincfi daemon enable --system              # units, the account `bincfi`, /var/lib/bincfi
+sudo /opt/bincfi/bin/bincfi prewarm --system /usr/sbin/varnishd # copies shared by every user
+```
+
+Then run the server with the system store. For a systemd service, `systemctl edit varnish`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/bincfi/bin/bincfi run --system /usr/sbin/varnishd ...the unit's own options...
+Environment=BINCFI_UNINSTRUMENTED=wait
+```
+
+Varnish also compiles its configuration with gcc at each start and reload: prewarm the compiler too (`gcc`, its `cc1`,
+`collect2`, `lto1` and `lto-wrapper`, `as`, `ld.bfd`, `make`, `rm`, `mv`, `touch`, `/bin/sh`), or its first start takes minutes. If
+binutils' plugin directory has `LLVMgold.so`, add `--exclude '*LLVM*'`. Its regular expressions use PCRE2's JIT:
+`bincfi jit enable --system /usr/sbin/varnishd pcre2`.
+
+- **What is shared.** `prewarm --system` fills a tree every user reads. It takes only files nobody but root can change
+  (the file and every directory above it), and says which one it refused: copies are found by build-id, and anyone can
+  make a library with glibc's.
+- **What is made on demand** goes to a tree of the user that asked, root included, and only that user's processes load
+  it. A system library that was not prewarmed is so rewritten once per user.
+- **A process whose real, effective and saved uids differ** gets prewarmed copies only: it is still someone else.
+- **Who may ask.** Every user. To allow one group, `systemctl edit bincfid.socket`: `[Socket]`, `SocketMode=0660`,
+  `SocketGroup=GROUP`.
+- **Commands.** `--system` (the same as `--store system`) works with `run`, `prewarm`, `audit`, `store`, `override`, `jit`
+  and `daemon`; those that write need root. After an upgrade: `sudo bincfi store refresh --system`. `store gc --system` also
+  removes the trees of users that no longer exist.
+- **Not served:** services with `DynamicUser=yes` (prewarmed copies only), a module first loaded after a `chroot`, and
+  containers: never mount the socket into one, its root would be taken for the machine's. A service with an AppArmor
+  profile needs `/var/lib/bincfi/store/** mr,` and `/run/bincfi/bincfid.sock rw,` in it (not tested yet).
+- **Limits per user:** 2 rewrites at once, and 2 GiB of copies, of which the oldest are removed first.
+
 ### Programs it starts, and code it generates
 
 **Child programs run protected too, when the store has them.** When a protected program starts another one (`system`, `popen`, `posix_spawn`, a shell running commands, a `#!` script) whose copy is in the store, the loader runs the child through itself, just as `bincfi run` would. So the child's own store copy and libraries are used. The child sees its normal `argv[0]`, and `/proc/self/exe` names the child program. The environment, including the `BINCFI_*` settings, is passed on.

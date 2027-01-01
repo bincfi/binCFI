@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# The system bincfid, started by its socket: one service for every user. Written by
+# `bincfi daemon enable --system`. It reads no user's file as root: a rewrite runs as the user
+# that asked for it (docs/design.md, "The system service").
+# KillMode=process: stopping the service leaves its running rewrites to finish.
+[Unit]
+Description=binCFI rewriting service for every user (wait mode)
+Documentation=https://bincfi.dev/usage/
+Requires=bincfid.socket
+After=bincfid.socket
+
+[Service]
+Type=simple
+ExecStart=@BINCFI@ daemon run --system @ARGS@
+KillMode=process
+Restart=on-failure
+TimeoutStopSec=30
+LimitNOFILE=65536
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bincfi /run/bincfi
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

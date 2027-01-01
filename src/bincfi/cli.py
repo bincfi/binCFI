@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from bincfi import __version__
+from bincfi import __version__, system
 from bincfi.deploy import LOADER, SYSTEM_LOADER, PrewarmStopped
 from bincfi.progress import Progress, duration
 
@@ -155,7 +155,28 @@ def _manifest(args: argparse.Namespace) -> list[Path]:
 def store_root(args: argparse.Namespace) -> Path:
     from bincfi import store
 
-    return args.store if args.store is not None else store.default_root()
+    return system.resolve(args.store) if args.store is not None else store.default_root()
+
+
+def add_system_option(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--system", dest="store", action="store_const", const=Path(system.NAME),
+                   help="the system store, shared by every user (as --store system; writing it needs root)")
+
+
+def system_store_ready(root: Path, files=()) -> bool:
+    """Before a command writes `root`: for the shared system store, make its directories and
+    refuse `files` someone other than root can change, unread. False if it said why not."""
+    if not system.is_shared(root):
+        return True
+    try:
+        system.prepare()
+        os.umask(0o022)
+        for f in files:
+            system.require_shareable(f)
+    except (OSError, system.SystemStoreError) as exc:
+        print(f"bincfi: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -170,7 +191,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 127
     env = dict(os.environ)
     if args.store is not None:
-        env["BINCFI_STORE"] = str(args.store.resolve())
+        env["BINCFI_STORE"] = system.NAME if system.is_name(args.store) else str(args.store.resolve())
     # Started as execvp would: argv[0] as typed, a script through its interpreter (DEP-5).
     try:
         file, argv = deploy.launch(prog, args.args, loader, store_root(args), argv0=args.program)
@@ -195,6 +216,9 @@ def cmd_store(args: argparse.Namespace) -> int:
     from bincfi.rewrite.emit import RewriteError
 
     root = store_root(args)
+    if args.action in ("put", "forget", "gc", "refresh") and not system_store_ready(
+            root, args.files if args.action == "put" else ()):
+        return 2
     if args.action in STORE_MAINTENANCE:
         return STORE_MAINTENANCE[args.action](args, root)
     if not args.files:
@@ -242,6 +266,8 @@ def _store_ls(args: argparse.Namespace, root: Path) -> int:
         if why is not None:
             print(f"{f.name}  failed: {why}")
     print(f"{n} copies in {root / store.FORMAT_DIR}", file=sys.stderr)
+    for uid, t in system.trees() if system.is_shared(root) and os.geteuid() == 0 else []:
+        print(f"{sum(1 for _ in store.copies(t))} copies in {t} ({system.user_name(uid) or 'nobody'})", file=sys.stderr)
     return 0
 
 
@@ -282,12 +308,14 @@ def _store_verify(args: argparse.Namespace, root: Path) -> int:
 def _store_gc(args: argparse.Namespace, root: Path) -> int:
     from bincfi import store
 
-    if store.service_running(root):
+    if store.service_running(system.STORE if system.is_shared(root) else root):
         print(f"bincfi: store gc: bincfid serves {root}; stop it first (bincfi daemon stop)", file=sys.stderr)
         return 2
     display = Progress()
     with display.ticking():
         gone = store.gc(root, dry_run=args.dry_run, progress=display.finding)
+        if system.is_shared(root):
+            gone += system.gc(dry_run=args.dry_run)
     display.close()
     for path, why in gone:
         print(f"{'would remove' if args.dry_run else 'removed'} {path}: {why}")
@@ -343,6 +371,8 @@ def _store_forget(args: argparse.Namespace, root: Path) -> int:
         bid = store.read_build_id(f) if Path(f).exists() else str(f)
         try:
             gone = store.forget(root, bid) if bid else []
+            for _, t in system.trees() if bid and system.is_shared(root) else []:
+                gone += store.forget(t, bid)
         except ValueError:
             gone = []
         if not bid:
@@ -391,6 +421,8 @@ def cmd_override(args: argparse.Namespace) -> int:
     from bincfi.rewrite.sites import RELAXABLE, RewrittenModule, SiteError
 
     root = store_root(args)
+    if args.action != "list" and not system_store_ready(root, [args.original]):
+        return 2
     try:
         bid = store.build_id_of(args.original)
         entries = store.read_overrides(root, bid)
@@ -495,6 +527,8 @@ def cmd_prewarm(args: argparse.Namespace) -> int:
     from bincfi import deploy, discover
 
     root = store_root(args)
+    if not system_store_ready(root):
+        return 2
     try:
         manifest = _manifest(args)
     except (OSError, ValueError) as exc:
@@ -654,6 +688,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_manifest_options(p)
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.add_argument(
         "--relax",
         type=_hex,
@@ -673,6 +708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="run a program under the binCFI loader (modules come from the store)")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"the instrumented loader (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.add_argument("program")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(func=cmd_run)
@@ -690,6 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("files", nargs="*", type=Path)
     p.add_argument("-n", "--dry-run", action="store_true", help="gc, refresh: only say what it would do")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.add_argument("--force", action="store_true", help="rewrite even if the store has a copy")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.set_defaults(func=cmd_store)
@@ -706,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("sites", nargs="*", type=_hex, help="original addresses of indirect jumps")
     p.add_argument("--reason", help="why (kept in the overrides file)")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.set_defaults(func=cmd_override)
 
     p = sub.add_parser("install-loader", help=f"rewrite the system loader into {LOADER} (needs root)")
@@ -726,6 +764,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("program", help="a program (path, or name in PATH) or #! script")
     p.add_argument("--loader", type=Path, default=LOADER, help=f"the instrumented loader to check (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser(
@@ -751,6 +790,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--loader", type=Path, default=LOADER, help=f"interpreter for copies of executables (default {LOADER})")
     p.add_argument("--store", type=Path, help="store directory (default: $BINCFI_STORE or ~/.cache/bincfi/store)")
+    add_system_option(p)
     p.add_argument("-q", "--quiet", action="store_true", help="no progress; list only modules that are not in the store")
     p.add_argument("-v", "--verbose", action="store_true", help="list every module, on a terminal too")
     p.set_defaults(func=cmd_prewarm)
@@ -771,6 +811,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # argparse before 3.12.7 takes no option between an action and its files (issue #38), and
+    # `store put --system FILE` is how one writes it: moved before the action.
+    if argv[:1] in (["store"], ["jit"], ["override"]) and "--system" in argv:
+        argv = [argv[0], "--system", *(a for a in argv[1:] if a != "--system")]
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()

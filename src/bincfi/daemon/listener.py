@@ -54,11 +54,11 @@ def running_pid(sock_path: str) -> int | None:
         return None
 
 
-def _private_dir(d: Path) -> None:
-    """The socket's directory: created 0700; one that exists must be ours and closed to others
-    (anyone who can write it could put their own socket there)."""
+def _private_dir(d: Path, mode: int = 0o700) -> None:
+    """The socket's directory: created with `mode`; one that exists must be ours and closed to
+    others (anyone who can write it could put their own socket there)."""
     try:
-        d.mkdir(parents=True, mode=0o700)
+        d.mkdir(parents=True, mode=mode)
     except FileExistsError:
         pass
     except OSError as exc:
@@ -69,7 +69,9 @@ def _private_dir(d: Path) -> None:
 
 
 class Listener:
-    def __init__(self, sock_path: str, root: Path):
+    def __init__(self, sock_path: str, root: Path, public: bool = False):
+        """`public`: every user may connect (the system service; under systemd, the unit decides)."""
+        self.public = public
         self.path = sock_path
         self.root = root
         self.activated = False
@@ -80,7 +82,7 @@ class Listener:
         d = Path(self.path).parent
         inherited = self._activation()
         if inherited is None:
-            _private_dir(d)
+            _private_dir(d, 0o755 if self.public else 0o700)
         try:
             lock = _lock(lock_path(self.path))
         except BlockingIOError:
@@ -104,12 +106,12 @@ class Listener:
             except FileNotFoundError:
                 pass
             s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-            old = os.umask(0o177)
+            old = os.umask(0o111 if self.public else 0o177)
             try:
                 s.bind(self.path)
             finally:
                 os.umask(old)
-            s.listen(64)
+            s.listen(1024 if self.public else 64)
             self.sock = s
         self.sock.setblocking(False)
         return self.sock

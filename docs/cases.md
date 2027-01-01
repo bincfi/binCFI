@@ -2165,6 +2165,40 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
     journald (`journalctl -t binCFI`).
 - **Commit:** (this change).
 
+### LDR-30 A server that becomes another user before it loads a module (Varnish's VCL)
+- **Where:** `varnishd` run as root with `-j unix,user=vcache` (Ubuntu's unit), wait mode; any server that switches user.
+- **Shape:** a forked process calls `close_range(3, ~0)`, `setuid(108)`, `dlopen("vgc.so")`. The module was compiled a
+  moment before, so no prewarm has it.
+- **Symptom:** `denied: not instrumented: .../vgc.so (bincfid unavailable...)`: root's `bincfid` and the loader accepted
+  their own uid only (issue #34).
+- **Fix:** the system service (docs/design.md): one `bincfid` for every user, and a tree of the store per uid.
+- **Justification:** a uid's tree is used only when the real, effective and saved uids are one. `varnishd` itself is
+  0/107/0 or 0/108/0 for moments and can become root again, so it gets prewarmed copies only.
+- **Test:** `tests/sysd/test_system.py::test_switched_server_loads_a_new_module`,
+  `::test_effective_uid_alone_gets_only_shared_copies`; `tests/sysd/test_units.py::test_varnish_as_packaged`.
+
+### LDR-31 The shared system store opened the original twice: a symlink race (TOCTOU)
+- **Where:** `bincfi prewarm --system` and `bincfi store put --system` (`store.put`, the shared tree only).
+- **Shape:** `store.put` validated the original with `system.require_shareable` (a path-based `realpath`/`lstat` walk)
+  and then re-opened it with `Path(original).read_bytes()` — two independent resolutions of the same name. A non-root
+  user who owned a component of the path flipped a symlink between the two opens.
+- **Symptom:** the check saw a root-owned file; the read got the user's file. Its bytes, carrying a build-id of the
+  user's choosing (glibc's, say), were written into the shared tree and then loaded by every user, root included: a
+  local privilege escalation, defeating the confused-deputy defence the shared tree exists for. Reproduced on the first
+  attempt with `store put --system` against a symlink the user flipped.
+- **Fix:** `system.open_shareable` opens the file once; `system.why_not_shared_fd` checks ownership on that descriptor
+  (`fstat`) and on the real path of the inode it pins (`/proc/self/fd`, whose directory chain must be root's throughout),
+  and `store.put` reads the copy from the same descriptor (`_read_fd`). An open descriptor fixes one inode, so no later
+  rename or symlink can change what is read. `O_NONBLOCK` keeps a symlink to a FIFO or device from hanging the open.
+- **Justification:** the design (design.md, "The system service", rule 2; plan section 4) required the check and the
+  rewrite to use one open descriptor; the first implementation did not. `fstat` alone is fooled by a FUSE file that
+  lies about its owner, but such a file needs a mount in its real path, which a non-root user cannot place inside a
+  chain of root-owned directories — the directory check on the pinned inode's real path still rejects it. The old
+  path-based `why_not_shared`/`require_shareable` stay, now only as an advisory early refusal and to leave others'
+  files out of a prewarm set; they are no longer the boundary.
+- **Test:** `tests/sysd/test_system.py::test_a_symlink_flip_never_reaches_the_shared_tree` (put and prewarm).
+- **Commit:** (this change).
+
 ## Shadow stack
 
 ### SS-1 A stack switch whose `ret` is under the next FDE (glibc `setcontext`)

@@ -123,8 +123,7 @@ class Service:
         """Serve until stopped. ListenerError if another service runs."""
         lsock = self.listener.open()
         self._open_log()
-        for t in store.abandoned(self.root):  # left by writers that are gone
-            t.unlink(missing_ok=True)
+        self._clean_up()
         # Imported now, so that each forked job has them already.
         import bincfi.rewrite.rewriter  # noqa: F401
         import bincfi.rewrite.sites  # noqa: F401
@@ -161,6 +160,10 @@ class Service:
             w.close()
         return 0
 
+    def _clean_up(self) -> None:
+        for t in store.abandoned(self.root):  # left by writers that are gone
+            t.unlink(missing_ok=True)
+
     def _event(self, key) -> None:
         what = key.data[0]
         if what == "listen":
@@ -189,13 +192,17 @@ class Service:
             except OSError:
                 return
             conn.setblocking(False)
-            _, uid, _ = P.peer(conn)
-            if uid != os.getuid():  # the socket is 0600 in a 0700 directory: never expected
-                self.log("refused", uid=uid)
+            if self._refuses_peer(conn, P.peer(conn)[1]):
                 conn.close()
                 continue
             self.pending[conn] = time.monotonic()
             self.sel.register(conn, selectors.EVENT_READ, ("conn",))
+
+    def _refuses_peer(self, conn: socket.socket, uid: int) -> bool:
+        if uid == os.getuid():
+            return False
+        self.log("refused", uid=uid)  # the socket is 0600 in a 0700 directory: never expected
+        return True
 
     def _readable(self, conn: socket.socket) -> None:
         try:
@@ -384,14 +391,17 @@ class Service:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if "stage" in msg:
-                job.stage, job.share = str(msg["stage"])[: P.STAGE_LEN - 1], float(msg.get("share", 0.0))
-            elif "deps" in msg:
-                self._prefetch(job, msg["deps"])
-            elif "done" in msg:
-                job.result = ("done", msg["done"])
-            elif "fail" in msg:
-                job.result = ("fail", msg["fail"], msg.get("reason", ""))
+            self._message(job, msg)
+
+    def _message(self, job: Job, msg: dict) -> None:
+        if "stage" in msg:
+            job.stage, job.share = str(msg["stage"])[: P.STAGE_LEN - 1], float(msg.get("share", 0.0))
+        elif "deps" in msg:
+            self._prefetch(job, msg["deps"])
+        elif "done" in msg:
+            job.result = ("done", msg["done"])
+        elif "fail" in msg:
+            job.result = ("fail", msg["fail"], msg.get("reason", ""))
 
     def _prefetch(self, parent: Job, paths: list[str]) -> None:
         if self.stopping is not None:  # only what a process waits for
@@ -418,16 +428,20 @@ class Service:
             self.log("prefetch", job=job.id, name=path, build_id=bid, by=parent.id)
         self._schedule()
 
+    def _drain(self, job: Job) -> None:
+        """What an ended job still has in its pipe."""
+        while job.reader >= 0:
+            self._pipe(job)
+            if job.reader >= 0 and not select_readable(job.reader):
+                break
+
     def _ended(self, job: Job) -> None:
         try:
             _, status = os.waitpid(job.pid, 0)
             code = os.waitstatus_to_exitcode(status)
         except ChildProcessError:
             code = None
-        while job.reader >= 0:
-            self._pipe(job)
-            if job.reader >= 0 and not select_readable(job.reader):
-                break
+        self._drain(job)
         if job.result is None:
             if code is not None and code < 0:
                 why = f"the rewrite was killed by signal {-code}" + (" (out of memory?)" if code == -9 else "")
@@ -459,9 +473,12 @@ class Service:
         job.waiters.clear()
         self._schedule()
 
+    def _refused(self, copy: Path, w: Waiter) -> str | None:
+        return refused_by(copy, w.fmt, w.abi_min, w.abi_cur)
+
     def _answer(self, w: Waiter, result: tuple) -> None:
         if result[0] == "done":
-            why = refused_by(Path(result[1]), w.fmt, w.abi_min, w.abi_cur)
+            why = self._refused(Path(result[1]), w)
             if why is None:
                 try:
                     fd = os.open(result[1], os.O_RDONLY | os.O_CLOEXEC)
@@ -584,7 +601,8 @@ class Service:
                     except (KeyError, ValueError):
                         pass
                     os.close(fd)
-            os.close(job.fd)
+            if job.fd >= 0:
+                os.close(job.fd)
         self.log("exit", running=[j.id for j in self.scheduler.running.values()], counts=self.counts)
         self.listener.close()
         if self.log_file is not None:

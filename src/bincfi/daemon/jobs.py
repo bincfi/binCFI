@@ -55,6 +55,12 @@ class Job:
     stage: str = "queued"
     share: float = 0.0
     result: tuple | None = None  # ("done", copy) or ("fail", code, reason)
+    # The system service (system.py): whose job it is, its process before it starts to rewrite
+    # (`pid` is 0 until then), the channel that starts it, and the process that takes the memory.
+    uid: int = -1
+    process: int = 0
+    go: socket.socket | None = None
+    rewriter: int = 0
 
     @property
     def estimate(self) -> int:
@@ -70,7 +76,7 @@ class Job:
 
     def to_come(self) -> int:
         """Memory it may still take (deploy._Running.to_come)."""
-        return max(0, self.estimate - max(0, deploy.resident(self.pid) - self.inherited))
+        return max(0, self.estimate - max(0, deploy.resident(self.rewriter or self.pid) - self.inherited))
 
     def describe(self) -> dict:
         now = time.monotonic()

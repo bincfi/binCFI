@@ -183,11 +183,12 @@ struct state {
     i32 nmods;
     u64 vdso_fn[NVDSO]; /* at offset 16: rt.s reads it (__bincfi_rt_state+16) */
     i32 nvdso, pad0;
-    i32 mode, secure, nwarned, pad;
+    i32 mode, secure, nwarned;
+    i32 sys; /* the system store (SYSTEM_STORE): trees root/ and uid/N/, a bincfid run by root */
     struct mod mods0[MAXMODS]; /* the GTT until it grows */
     struct fdent fds[MAXFDS];
     u32 warned[256]; /* hashes of the paths already warned about */
-    char store[512]; /* store root, empty if none */
+    char store[512]; /* store root, empty if none; with sys, the directory of the trees */
     char log[512];   /* BINCFI_LOG=FILE, absolute (logto LOG_FILE) */
     char loader[256]; /* this loader's path, for exec following; empty: not followed */
     char main[256];   /* the program's path when ld.so was run as the program (/proc/self/exe) */
@@ -865,13 +866,45 @@ static int read_elf(i64 fd, struct fdent *e, u8 *bid, i32 *bidlen) {
 
 /* -- the store --------------------------------------------------------------------------- */
 
+/* The system store (docs/design.md, "The system service"): `<store>/root` holds what the admin
+   prewarmed, for every user; `<store>/uid/N` what bincfid made at run time for uid N. The uid
+   whose tree this process may use, or -1: only when the real, effective and saved uids are one,
+   since a process that is another user for a while (varnishd: 0/107/0) would load that user's
+   code and could then become root again. Asked at each use, never remembered: servers switch. */
+enum { SYS_getresuid = 118 };
+static i64 sys_uid(void) {
+    u32 r = 0, e = 1, v = 2;
+    if (sc3(SYS_getresuid, &r, &e, &v) != 0 || r != e || e != v) return -1;
+    return (i64)e;
+}
+
+/* The directory of the tree of uid `uid` (-1: the shared one) in out (640 bytes); its length. */
+static u64 tree_dir(const struct state *s, i64 uid, char *out) {
+    u64 n = cat(out, 0, 640, s->store);
+    if (!s->sys) return n;
+    if (uid < 0) return cat(out, n, 640, "/root");
+    n = cat(out, n, 640, "/uid/");
+    return cat_dec(out, n, 640, (u64)uid);
+}
+
 /* Open the store's copy of the original with build-id bid, checked: path receives its
    name (640 bytes), se its ELF description. Returns the descriptor, 0 on a miss, -1 for a
-   stale or unsafe store file (reported). */
+   stale or unsafe store file (reported). The system store: the shared tree, then, on a miss
+   (or a copy there this loader refuses), this uid's own. */
 static i64 check_copy(i64 sfd, const u8 *bid, i32 bidlen, const char *path, struct fdent *se);
+static i64 tree_open(const struct state *s, i64 uid, const u8 *bid, i32 bidlen, char *path, struct fdent *se);
 static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, struct fdent *se) {
-    static const char hex[] = "0123456789abcdef";
     if (!s->store[0] || bidlen < 2) return 0;
+    i64 sfd = tree_open(s, -1, bid, bidlen, path, se);
+    if (sfd > 0 || !s->sys) return sfd;
+    i64 uid = sys_uid();
+    if (uid < 0) return sfd;
+    i64 own = tree_open(s, uid, bid, bidlen, path, se);
+    return own ? own : sfd;
+}
+
+static i64 tree_open(const struct state *s, i64 uid, const u8 *bid, i32 bidlen, char *path, struct fdent *se) {
+    static const char hex[] = "0123456789abcdef";
     char name[80];
     u64 k = 0;
     for (i32 i = 0; i < bidlen; i++) {
@@ -880,7 +913,7 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
         if (i == 0) name[k++] = '/';
     }
     name[k] = 0;
-    u64 n = cat(path, 0, 640, s->store);
+    u64 n = tree_dir(s, uid, path);
     n = cat(path, n, 640, "/f" STR(FORMAT) "/");
     cat(path, n, 640, name);
     i64 sfd = sc4(SYS_openat, AT_FDCWD, path, O_CLOEXEC, 0);
@@ -890,17 +923,18 @@ static i64 store_open(struct state *s, const u8 *bid, i32 bidlen, char *path, st
 
 /* The checks of a store file open as sfd (`path` names it in messages): a regular file owned
    by this user or root and not writable by others, a rewritten module this loader runs, of the
-   original with build-id bid. Returns sfd, or -1 with sfd closed (reported). Also for the copy
-   bincfid sends (waitc.c). */
+   original with build-id bid. In the system store every copy is root's. Returns sfd, or -1 with
+   sfd closed (reported). Also for the copy bincfid sends (waitc.c). */
 static i64 check_copy(i64 sfd, const u8 *bid, i32 bidlen, const char *path, struct fdent *se) {
     u8 st[144];
-    u32 uid = (u32)sc1(SYS_getuid, 0);
+    u32 uid = ST()->sys ? 0 : (u32)sc1(SYS_getuid, 0);
     u8 sbid[32];
     i32 sbidlen;
     int ok = sc2(SYS_fstat, sfd, st) == 0;
     u32 mode = rd32(st + 24), owner = rd32(st + 28);
     if (!ok || (mode & 0170000) != 0100000 || (owner != uid && owner != 0) || (mode & 022)) {
-        say("WARNING: unsafe store file ignored (not a regular file owned by you, or writable by others): ", path, "");
+        say(ST()->sys ? "WARNING: unsafe store file ignored (not a regular file owned by root, or writable by others): "
+                      : "WARNING: unsafe store file ignored (not a regular file owned by you, or writable by others): ", path, "");
         sc1(SYS_close, sfd);
         return -1;
     }
@@ -2782,9 +2816,17 @@ static u64 atou(const char *v) {
 
 /* Wait mode's settings (not under AT_SECURE; after the store): bincfid's socket, as
    daemon/protocol.py default_socket chooses it ($BINCFI_SOCKET; else in the runtime directory,
-   $XDG_RUNTIME_DIR or /run/user/UID, whichever exists; else in the store);
+   $XDG_RUNTIME_DIR or /run/user/UID, whichever exists; else in the store; for the system
+   store, SYSTEM_SOCKET);
    BINCFI_WAIT_TIMEOUT; and, for tests, a debug loader's shorter silence limit
    (BINCFI_DEBUG_HEARTBEAT, seconds). */
+/* BINCFI_STORE=system, or the system store by its path (what a parent passes on with
+   --bincfi-store): two trees instead of one, and root's bincfid. */
+static void store_kind(struct state *s) {
+    s->sys = streq(s->store, "system") || streq(s->store, SYSTEM_STORE);
+    if (s->sys) cat(s->store, 0, sizeof s->store, SYSTEM_STORE);
+}
+
 static int is_dir(const char *p) { return sc3(SYS_faccessat, AT_FDCWD, p, X_OK) == 0; }
 
 static void wait_settings(struct state *s, char **envp) {
@@ -2794,6 +2836,8 @@ static void wait_settings(struct state *s, char **envp) {
     cat_dec(run, n, sizeof run, (u64)sc0(SYS_getuid));
     if (v && *v == '/') {
         cat(s->sock, 0, sizeof s->sock, v);
+    } else if (s->sys) {
+        cat(s->sock, 0, sizeof s->sock, SYSTEM_SOCKET);
     } else if ((v = getenv_(envp, "XDG_RUNTIME_DIR")) && *v == '/' && is_dir(v)) {
         n = cat(s->sock, 0, sizeof s->sock, v);
         cat(s->sock, n, sizeof s->sock, "/bincfi/bincfid.sock");
@@ -2842,6 +2886,7 @@ HID u64 *rt_init(u64 *sp) {
     s->wait_silence = WAIT_SILENCE;
     s->wait_fd = -1;
     s->store[0] = 0;
+    s->sys = 0;
     s->loader[0] = 0;
     s->main[0] = 0;
     s->follow = FOLLOW_ON;
@@ -2890,6 +2935,7 @@ HID u64 *rt_init(u64 *sp) {
             u64 n = cat(s->store, 0, sizeof s->store, store);
             cat(s->store, n, sizeof s->store, "/.cache/bincfi/store");
         }
+        store_kind(s);
         if (s->mode == MODE_WAIT) wait_settings(s, envp);
     }
 
@@ -2985,7 +3031,10 @@ HID u64 *rt_init(u64 *sp) {
                another one (`env -i`), still gets its modules from there. Taken off like
                --argv0 (docs/cases.md LDR-16). */
             if (argc >= 4 && streq(argv[1], "--bincfi-store")) {
-                if (!secure) cat(s->store, 0, sizeof s->store, argv[2]);
+                if (!secure) {
+                    cat(s->store, 0, sizeof s->store, argv[2]);
+                    store_kind(s);
+                }
                 sp[3] = sp[1];
                 sp[2] = (u64)(argc - 2);
                 sp += 2;

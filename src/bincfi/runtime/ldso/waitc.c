@@ -115,11 +115,12 @@ static void unshow(struct wshow *w) {
     w->drawn = 0;
 }
 
-/* The module's lock file (store.py lock_path): held while a writer makes its copy. */
+/* The module's lock file (store.py lock_path): held while a writer makes its copy. In the
+   system store, the one of this uid's tree: bincfid writes no other for this process. */
 static int lock_held(const struct state *s, const u8 *bid, i32 bidlen) {
     static const char hex[] = "0123456789abcdef";
     char p[640];
-    u64 n = cat(p, 0, sizeof p, s->store);
+    u64 n = tree_dir(s, s->sys ? sys_uid() : -1, p);
     n = cat(p, n, sizeof p, "/tmp/lock/");
     for (i32 i = 0; i < bidlen && n + 3 < sizeof p; i++) {
         p[n++] = hex[bid[i] >> 4];
@@ -133,7 +134,7 @@ static int lock_held(const struct state *s, const u8 *bid, i32 bidlen) {
     return r == -EAGAIN;
 }
 
-/* A connected socket to bincfid whose peer is this user, or -1. */
+/* A connected socket to bincfid whose peer is this user (the system store: root), or -1. */
 static i64 wait_connect(const struct state *s, u64 patience_ms) {
     i64 c = sc3(SYS_socket, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (c < 0) return -1;
@@ -152,7 +153,8 @@ static i64 wait_connect(const struct state *s, u64 patience_ms) {
     }
     struct { i32 pid; u32 uid, gid; } cred;
     u32 len = sizeof cred;
-    if (sc6(SYS_getsockopt, c, SOL_SOCKET, SO_PEERCRED, (i64)&cred, (i64)&len, 0) < 0 || cred.uid != (u32)sc0(SYS_getuid)) {
+    if (sc6(SYS_getsockopt, c, SOL_SOCKET, SO_PEERCRED, (i64)&cred, (i64)&len, 0) < 0 || 
+        cred.uid != (s->sys ? 0 : (u32)sc0(SYS_getuid))) {
         say("WARNING: bincfid's socket is served by another user; not used: ", s->sock, "");
         sc1(SYS_close, c);
         return -1;
@@ -267,6 +269,10 @@ static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, i
         cat(why, 0, cap, "no build-id: the store finds copies by build-id");
         return -1;
     }
+    if (s->sys && sys_uid() < 0) { /* no tree is safe for it but the shared one (sys_uid) */
+        cat(why, 0, cap, "not prewarmed, and the process's real, effective and saved uids differ");
+        return -1;
+    }
     struct wshow w;
     w.start = now_ms();
     w.tty = stderr_is_terminal();
@@ -322,6 +328,7 @@ static i64 wait_copy(const struct state *s, i64 fd, const u8 *bid, i32 bidlen, i
             if (c >= 0) continue;
         }
         cat(why, 0, cap, connected_once ? "bincfid stopped before the copy was made"
+                         : s->sys       ? "bincfid unavailable: start it with `sudo bincfi daemon start --system`"
                                         : "bincfid unavailable: start it with `bincfi daemon start`");
         break;
     }
