@@ -23,6 +23,9 @@ def check_artifacts(dist: Path, version: str) -> Path:
         for name in subprocess.check_output(["git", "ls-files", "src/bincfi"], text=True).splitlines():
             if archive.read(name.removeprefix("src/")) != Path(name).read_bytes():
                 raise SystemExit(f"Wheel does not match {name}")
+        for name in ("Dockerfile", "launch", "prepare", "bundle.sh"):
+            if archive.read("bincfi/_docker/" + name) != Path("docker", name).read_bytes():
+                raise SystemExit(f"Wheel does not match docker/{name}")
     return wheel
 
 
@@ -41,6 +44,7 @@ def smoke(work: Path, wheel: Path, version: str) -> None:
         return subprocess.check_output([venv / "bin/bincfi", *args], env=env, cwd=work, text=True)
 
     assert run("--version").strip() == f"bincfi {version}"
+    assert "harden" in run("docker", "--help")
     run("install-loader", "--dest", loader)
     print(run("prewarm", "--no-discover", "--loader", loader, "/usr/bin/true"))
     print(run("audit", "--loader", loader, "/usr/bin/true"))

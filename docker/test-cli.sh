@@ -29,7 +29,9 @@ STOPSIGNAL SIGQUIT
 USER 65534:65534
 CMD ["nginx", "-e", "stderr", "-g", "daemon off;"]
 APP
-bincfi docker harden bincfi-cli:nginx-base -t bincfi-cli:nginx --validate
+toolkit=()
+if [[ ${CANDIDATE_TOOLKIT:-0} == 1 ]]; then toolkit=(--toolkit bincfi-toolkit:phase-b); fi
+bincfi docker harden bincfi-cli:nginx-base -t bincfi-cli:nginx --validate "${toolkit[@]}"
 cid=$(docker run -d --network none --cap-drop ALL bincfi-cli:nginx)
 trap 'docker logs "$cid" >&2; docker rm -f "$cid" >/dev/null; rm -f "$work/Dockerfile"; rmdir "$work"' EXIT
 docker exec -i "$cid" /opt/bincfi/bin/python3.12 -I - nginx wait < docker/cloud/check.py

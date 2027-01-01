@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# "test" keeps the existing evaluation fixtures. Toolkit checks always run.
+test = ["nginx", "redis", "valkey", "memcached"]
+
+# Explicit release decision. Only tested services and/or "toolkit" may be selected.
+publish = []
+# Supply the reviewed redistribution notices and corresponding source URL before publishing.
+source_url = ""

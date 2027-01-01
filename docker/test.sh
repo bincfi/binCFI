@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Run from the repository root. The demo tags are local and disposable.
 set -euo pipefail
-docker build -t bincfi-toolkit:phase-b docker
+if [[ ${CANDIDATE_TOOLKIT:-0} != 1 ]]; then docker build -t bincfi-toolkit:phase-b docker; fi
 build() {
     local name=$1
     shift
