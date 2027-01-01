@@ -17,9 +17,6 @@ The [bincfi-images releases](https://github.com/bincfi/bincfi-images/releases)
 list the exact versions and digests, with a test report and an SPDX inventory
 for each image, and the corresponding sources.
 
-<!-- RELEASE_IMAGES -->
-<!-- END_RELEASE_IMAGES -->
-
 ## Run an image
 
 === "NGINX"

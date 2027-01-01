@@ -75,45 +75,11 @@ The candidate archive includes image tar files, SPDX inventories and a
 manifest with the Git tree, wheel checksum, base digests, image IDs, package
 versions, startup samples and checksums. Retention is 14 days.
 
-### Select images in the release PR
+Choose the services to test with `test` in [the catalog](docker/catalog.toml).
+The toolkit is always tested. To test an existing release again, run
+**Docker release candidate** manually on `main` with its tag.
 
-Set `test` and `publish` in [the catalog](docker/catalog.toml). The toolkit
-is always tested. Only tested services and the toolkit can be published.
-Leave `publish = []` for a Python-only release. To publish, review third-party
-licenses and redistribution obligations, preserve notices and make required
-corresponding sources available. Set `source_url` to the reviewed HTTPS
-sources and notices page. Automated SBOM and file checks cover only part of
-this review.
-
-Before the first image release, create a GitHub environment called `ghcr`.
-Require a maintainer review and restrict deployments to tags matching `v*`.
-Allow the repository workflow to create packages in the organization. For
-existing packages, grant this repository write access. Ensure each name is
-available and intended for public distribution. Making a package public is
-irreversible. Never publish a private application or include secrets.
-
-### Promote the tested images
-
-Publishing a stable GitHub release runs **Publish release images** separately
-from PyPI. A tag push alone does nothing. The resolver looks for a successful
-run of the candidate workflow in this repository with the tagged tree. Check
-the run and the release contents before approving the environment. The
-publisher validates checksums, loads the tested archives and pushes versioned
-tags. It never builds images. If a new package starts private, check the
-package contents, make it public on GitHub and rerun the failed job. An
-existing version tag with a different image ID stops promotion.
-
-After anonymous digest pulls and smoke checks, the workflow attaches
-`bincfi-images.json` and SPDX files to the GitHub release and advances
-`latest`. Pages reads these assets to refresh the public catalog. Verify
-the catalog and try a digest pull with an empty Docker config. If the catalog
-build fails, rerun Pages. For rollback, redeploy the previously recorded
-digest. If a multi-package update fails, check every tag against the previous
-manifest. Restoring existing tags is best effort because GHCR updates each
-package independently.
-
-If no matching candidate remains, run **Docker release candidate** manually
-on `main` with the existing stable tag, review the new report and rerun
-**Publish release images** from its resolver. Do not change the release
-tag. A conflicting published image requires a new patch release. There
-are no scheduled rebuilds.
+These images are for testing only, and this repository does not publish them.
+The public images on GHCR are built, reviewed and released by
+[bincfi-images](https://github.com/bincfi/bincfi-images/blob/main/RELEASING.md)
+from the published PyPI wheel.

@@ -8,13 +8,10 @@ name: Pages
 on:
   push:
     branches: [main]
-    paths: [docs/**, docker/render.py, docker/catalog.py, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
+    paths: [docs/**, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
   pull_request:
-    paths: [docs/**, docker/render.py, docker/catalog.py, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
+    paths: [docs/**, mkdocs.yml, pyproject.toml, uv.lock, .github/workflows/pages.yml]
   workflow_dispatch:
-  workflow_run:
-    workflows: [Publish release images]
-    types: [completed]
 
 permissions:
   contents: read
@@ -25,7 +22,6 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -33,11 +29,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
-      - name: Populate the catalog from published image manifests
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 docker/render.py
       - name: "Build the site (strict: broken links and anchors fail)"
         env:
           NO_MKDOCS_2_WARNING: "1"
