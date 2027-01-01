@@ -1,23 +1,51 @@
 # Pre-hardened images
 
-Four services are published on GHCR as Linux amd64 images. Each is built from
-the official upstream image, pinned by digest, and keeps its entrypoint, ports
-and volumes. Anyone can pull them without an account. They are
-[research builds](https://github.com/bincfi/binCFI/blob/main/SECURITY.md): use
-disposable data.
+All 17 images are public on GHCR for Linux amd64. Each uses binCFI 0.5.0 with
+prewarm + deny. No login is required. Omitting the tag selects `:latest`.
 
-| Service | Image | Upstream series | Port | Tested configurations |
-|---|---|---|---:|---|
-| NGINX | `ghcr.io/bincfi/nginx` | 1.30 | 80 | [NGINX](https://github.com/bincfi/bincfi-images/blob/main/images/nginx/README.md) |
-| Redis | `ghcr.io/bincfi/redis` | 7.2 | 6379 | [Redis](https://github.com/bincfi/bincfi-images/blob/main/images/redis/README.md) |
-| Valkey | `ghcr.io/bincfi/valkey` | 9.1 | 6379 | [Valkey](https://github.com/bincfi/bincfi-images/blob/main/images/valkey/README.md) |
-| Memcached | `ghcr.io/bincfi/memcached` | 1.6 | 11211 | [Memcached](https://github.com/bincfi/bincfi-images/blob/main/images/memcached/README.md) |
+These are [research builds](https://github.com/bincfi/binCFI/blob/main/SECURITY.md).
+Use disposable data. For a quick check, run Node as the unprivileged node user.
+
+```bash
+docker run --rm --user node ghcr.io/bincfi/node node --version
+```
+
+## Images based on official upstream builds
+
+For the tested configurations, keep the upstream startup command, ports, environment and volumes. Follow the service link to check the limits before changing an existing deployment.
+
+| Service guide | Version | Pull command | Configuration |
+| --- | --- | --- | --- |
+| [NGINX](https://github.com/bincfi/bincfi-images/blob/main/images/nginx/README.md) | 1.30.9 | `docker pull ghcr.io/bincfi/nginx` | HTTP on port 80 |
+| [Redis](https://github.com/bincfi/bincfi-images/blob/main/images/redis/README.md) | 7.2.17 | `docker pull ghcr.io/bincfi/redis` | Redis 7.2 on port 6379 |
+| [Valkey](https://github.com/bincfi/bincfi-images/blob/main/images/valkey/README.md) | 9.1.5 | `docker pull ghcr.io/bincfi/valkey` | TCP 6379 |
+| [Memcached](https://github.com/bincfi/bincfi-images/blob/main/images/memcached/README.md) | 1.6.47 | `docker pull ghcr.io/bincfi/memcached` | TCP 11211 |
+| [HAProxy](https://github.com/bincfi/bincfi-images/blob/main/images/haproxy/README.md) | 3.2.31 | `docker pull ghcr.io/bincfi/haproxy` | Mount haproxy.cfg |
+| [Apache HTTP Server](https://github.com/bincfi/bincfi-images/blob/main/images/apache/README.md) | 2.4.72 | `docker pull ghcr.io/bincfi/apache` | Use httpd-foreground |
+| [PostgreSQL](https://github.com/bincfi/bincfi-images/blob/main/images/postgresql/README.md) | 17.12 | `docker pull ghcr.io/bincfi/postgresql` | Set POSTGRES_PASSWORD |
+| [MySQL](https://github.com/bincfi/bincfi-images/blob/main/images/mysql/README.md) | 8.4.13.1 | `docker pull ghcr.io/bincfi/mysql` | Set MYSQL_ROOT_PASSWORD |
+| [MariaDB](https://github.com/bincfi/bincfi-images/blob/main/images/mariadb/README.md) | 11.4.14 | `docker pull ghcr.io/bincfi/mariadb` | Set MARIADB_ROOT_PASSWORD |
+| [WordPress](https://github.com/bincfi/bincfi-images/blob/main/images/wordpress/README.md) | 7.2 | `docker pull ghcr.io/bincfi/wordpress` | Apache and PHP setup page |
+| [Node.js](https://github.com/bincfi/bincfi-images/blob/main/images/node/README.md) | 22.24.0 | `docker pull ghcr.io/bincfi/node` | V8 JIT enabled for Node |
+
+## Debian reference images
+
+These six images use example configurations from this project. Review the configuration and supply your own data before use.
+
+| Service guide | Version | Pull command | Configuration |
+| --- | --- | --- | --- |
+| [BIND 9](https://github.com/bincfi/bincfi-images/blob/main/images/bind9/README.md) | 9.20.30 | `docker pull ghcr.io/bincfi/bind9` | Authoritative example.test zone |
+| [Unbound](https://github.com/bincfi/bincfi-images/blob/main/images/unbound/README.md) | 1.26.3 | `docker pull ghcr.io/bincfi/unbound` | Local DNS zone |
+| [Squid](https://github.com/bincfi/bincfi-images/blob/main/images/squid/README.md) | 6.13 | `docker pull ghcr.io/bincfi/squid` | Local clients only |
+| [ImageMagick](https://github.com/bincfi/bincfi-images/blob/main/images/imagemagick/README.md) | 7.1.1.43 | `docker pull ghcr.io/bincfi/imagemagick` | Pass CLI arguments directly |
+| [OpenSSH](https://github.com/bincfi/bincfi-images/blob/main/images/ssh/README.md) | 10.0p1 | `docker pull ghcr.io/bincfi/ssh` | Listener only, no accounts provisioned |
+| [FastAPI example](https://github.com/bincfi/bincfi-images/blob/main/images/pyapp/README.md) | 0.115.11 | `docker pull ghcr.io/bincfi/pyapp` | Uvicorn on port 8000 |
 
 The [bincfi-images releases](https://github.com/bincfi/bincfi-images/releases)
 list the exact versions and digests, with a test report and an SPDX inventory
 for each image, and the corresponding sources.
 
-## Run an image
+## Run a service locally
 
 === "NGINX"
 
@@ -67,8 +95,10 @@ docker rm -fv demo     # also deletes the demo's data
 
 ## What is protected
 
-The server and its workers run in **deny** mode from a store prepared during
-the build: a library that was not prepared does not load. Extra modules
+The documented program runs in **deny** mode. Libraries missing from the
+prepared store cannot load. Node opts in to V8 before prewarming. binCFI
+does not check dynamically generated JIT code. The OpenSSH checks cover the
+listener and banner only. Extra modules
 therefore need an image of their own. The upstream entrypoint script, health
 checks and commands you run with `docker exec` can run outside binCFI. Keep the
 default entrypoint, and read the

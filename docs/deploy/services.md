@@ -1,5 +1,7 @@
 # Cloud service recipes
 
+To skip the local build, [choose one of 17 public GHCR images](catalog/index.md).
+
 Run one of four single-UID services from [bincfi-eval](https://github.com/bincfi/bincfi-eval/blob/main/lib/cover.sh)
 on a native x86-64 Linux Docker host. These recipes use Ubuntu 24.04 packages
 and the [cloud Dockerfile](https://github.com/bincfi/binCFI/blob/main/docker/cloud/Dockerfile).

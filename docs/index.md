@@ -6,7 +6,7 @@
 integrity (CFI) to x86-64 ELF programs by static binary rewriting. It needs no source code, no
 debug information, no recompilation and no special hardware.
 
-[Deploy binCFI](deploy/index.md){ .md-button .md-button--primary } [Explore service recipes](deploy/services.md){ .md-button }
+[Deploy binCFI](deploy/index.md){ .md-button .md-button--primary } [Browse 17 Docker images](deploy/catalog/index.md){ .md-button } [Explore service recipes](deploy/services.md){ .md-button }
 
 It rewrites a program, every shared library it loads and the dynamic loader `ld.so`, then
 checks every indirect branch of the whole process against the Bin-CFI policy of Zhang and Sekar,

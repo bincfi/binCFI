@@ -117,6 +117,7 @@ and [check the running service](services.md#verify-protection).
 
 [Browse the GHCR catalog →](catalog/index.md){ .md-button .md-button--primary }
 
-NGINX, Redis, Valkey and Memcached are ready to pull from GHCR. To build and
-compare the services locally, use the [service recipes](services.md). If a
+Pull 17 public Linux amd64 images from GHCR, including 11 based on official
+upstream builds and six Debian reference images. Each uses prewarm + deny.
+The [local comparison recipes](services.md) cover NGINX, Redis, Valkey and Memcached. If a
 build or startup fails, follow the [troubleshooting guide](troubleshooting.md).
