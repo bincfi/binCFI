@@ -50,7 +50,9 @@ See the [0.4.0 release notes](docs/releases/0.4.0.md) for on-demand rewriting an
 - **`/proc/self/exe`** names the program.
 - **Generated code** (JITs) is refused in deny mode, except the engines a program is opted in to with `bincfi jit enable`: PCRE2, Python's perf trampolines, PHP 8's JIT, Node.js 18 and later (V8) and PostgreSQL's JIT (LLVM). [docs/jit-status.md](docs/jit-status.md) lists what works and the gaps. libffi closures (python `ctypes`) work.
 
-**New in 0.4.0 (M6)** — **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by `bincfid`, a per-user service, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5).
+**New in 0.4.0 (M6)** — **on-demand rewriting** (`BINCFI_UNINSTRUMENTED=wait`). A module the store lacks is rewritten by a service, `bincfid`, while the process waits; a program runs protected without a prewarm ([docs/usage.md](docs/usage.md) section 5). `bincfid` runs in one of two ways:
+- **Per-user (default):** `bincfi daemon start`. For your own programs; the service needs no root and serves only you.
+- **System (new in 0.5.0):** `sudo /opt/bincfi/bin/bincfi daemon enable --system`. One service for every user, for servers, in particular those that start as root and then switch user, such as Varnish.
 
 Hardening and evaluation (M7) are in progress. Progress and decisions: [PROGRESS.md](PROGRESS.md).
 

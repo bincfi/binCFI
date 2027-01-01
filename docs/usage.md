@@ -10,7 +10,7 @@ binCFI writes a **rewritten copy** of an x86-64 ELF program or library. In the c
 
 Three things make it work:
 
-- **Rewritten copies.** Originals are never modified. The copy of a program is a file you choose (`bincfi rewrite -o`). Copies of libraries go into a per-user **store**, `~/.cache/bincfi/store`.
+- **Rewritten copies.** Originals are never modified. The copy of a program is a file you choose (`bincfi rewrite -o`). Copies of libraries go into a per-user **store**, `~/.cache/bincfi/store` (or, for servers, the system store: section 5).
 - **The binCFI loader** (`/lib64/ld-bincfi64.so.2`). This is a rewritten copy of the system's `ld.so`. While it loads a program, it swaps in the store's copy of each library and connects the checks across modules.
 - **Whole-process protection.** Checks are fully effective only when the program, its libraries and the loader are all rewritten. The loader reports anything that isn't, and can refuse to run it.
 
@@ -274,7 +274,7 @@ loader /lib64/ld-bincfi64.so.2: installed; store /home/you/.cache/bincfi/store
 | `warn` (default) | Load the original and print one warning for each module. The program then crashes at its first transfer between that module and a rewritten one. |
 | `quiet` | The same, silently. |
 | `deny` | Stop before any of that module's code runs (exit status 127). |
-| `wait` | Ask your rewriting service, `bincfid`, for a copy and wait while it is made; if none can be had, stop as `deny` does. See "Rewriting on demand" below. |
+| `wait` | Ask the rewriting service, `bincfid`, for a copy and wait while it is made; if none can be had, stop as `deny` does. See "Rewriting on demand" below. |
 
 For example, with libcrypto missing from the store:
 
@@ -299,9 +299,26 @@ Without a system log (a minimal container), warnings on a non-terminal are dropp
 
 Wait mode requires the binCFI loader from 0.4.0 or later. If upgrading from 0.3.0, reinstall the loader first (section 2).
 In `wait` mode a program runs protected without a prewarm. When a module it loads has no copy in the store, the loader
-asks `bincfid`, a service of your own user, to rewrite it, and the process waits until the copy is ready. Copies go into
+asks a service, `bincfid`, to rewrite it, and the process waits until the copy is ready. Copies go into
 the store, so each module is rewritten once: the next run, and every other program using it, finds it there and never
 talks to the service.
+
+#### Which `bincfid` to use
+
+| | Per-user service (default) | System service (`--system`, new in 0.5.0) |
+|---|---|---|
+| **Use it for** | your own programs, development, containers | servers, above all those that start as root and then switch user (Varnish) |
+| **Serves** | only processes of the user that runs it | every user |
+| **Needs root** | no (installing the loader does, once: section 2) | yes, and a binCFI that only root can change, such as `/opt/bincfi` |
+| **Start it with** | `bincfi daemon start` or `bincfi daemon enable` | `sudo /opt/bincfi/bin/bincfi daemon enable --system` |
+| **Run a program with** | `bincfi run PROGRAM` | `/opt/bincfi/bin/bincfi run --system PROGRAM` |
+| **Store** | `~/.cache/bincfi/store` | `/var/lib/bincfi/store`: prewarmed copies shared by all, the others kept apart per user |
+
+Both need `BINCFI_UNINSTRUMENTED=wait` in the program's environment. They have separate stores and sockets, so both can
+run on one machine; a program uses the service of the store it runs with. The rest of this section describes the
+per-user service; the next one covers what differs for the system service.
+
+#### The per-user service
 
 ```bash
 bincfi daemon start                          # in the background; or: bincfi daemon enable (systemd, see below)
@@ -353,7 +370,7 @@ without systemd, containers), use `bincfi daemon start`, which runs it in the ba
 | `bincfi daemon stop [--abort] [--timeout S]` | Stop it: it answers the processes waiting now for `S` seconds (default 10), as their rewrites finish. `--abort`: end the running rewrites (exit status 1 if that cannot be confirmed). |
 | `bincfi daemon status [--json]` | Whether it runs, its rewrites with their progress, and the processes waiting. |
 | `bincfi daemon log [-f] [-n LINES]` | Its log (`<store>/bincfid.log`): every request, hit, rewrite and failure. |
-| `bincfi daemon enable\|disable` | Install or remove the systemd user units. |
+| `bincfi daemon enable\|disable` | Install or remove the systemd user units (with `--system`: the system's units, as root). |
 
 **Its socket** is `$BINCFI_SOCKET` if set, otherwise `bincfi/bincfid.sock` in your runtime directory
 (`$XDG_RUNTIME_DIR`, or `/run/user/UID`), otherwise, without one (no login session), `<store>/tmp/bincfid.sock`. The
@@ -366,9 +383,9 @@ for 30 seconds is given up sooner).
 others, made for this loader, and of the module it opened. It talks only to a service running as your own user, and
 the service only to processes of your user. Set-id programs ignore the environment, so they never use `wait` mode.
 
-### One service for every user (servers that switch user)
+### The system service: one `bincfid` for every user
 
-The service above is your own: it serves only your processes. A server that starts as root and then becomes another user
+The per-user service serves only your processes. A server that starts as root and then becomes another user
 (Varnish, for example) needs the system service: one `bincfid`, run by root, that serves every user. binCFI must be
 installed where only root can change it (section 2 shows `/opt/bincfi`).
 
@@ -611,7 +628,7 @@ rm -rf ~/.cache/bincfi                           # your store (and the test cach
 | `bincfi audit [--loader PATH] PROG` | Show which of a program's modules the store has (PROG: a path, or a name in `PATH`). |
 | `bincfi store put\|path FILE...` | Add one module to the store, or show where its copy is. |
 | `bincfi store ls\|verify\|gc\|forget\|refresh` | List the store, check its copies, remove what is no longer needed, forget a module, rewrite upgraded originals (section 8). |
-| `bincfi daemon run\|start\|stop\|status\|log\|enable\|disable` | The rewriting service of `wait` mode (section 5). |
+| `bincfi daemon run\|start\|stop\|status\|log\|enable\|disable` | The rewriting service of `wait` mode: your own, or with `--system` one for every user (section 5). |
 | `bincfi sites FILE` | List a rewritten file's indirect-branch sites and their checks. |
 | `bincfi override add\|remove\|list ORIGINAL [SITE...]` | Relax mislabelled jumps in a store copy. |
 | `bincfi jit enable\|disable\|status [PROG] [ENGINE...]` | Let a program's JIT engines (PCRE2, Python's perf trampolines, PHP's opcache, V8, PostgreSQL's LLVM) make JIT code, or stop it. |

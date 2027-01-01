@@ -72,8 +72,10 @@ uninstall, follow the [user guide](usage.md).
 - It has known self-protection gaps: an exploit that can already make policy-compliant calls with
   chosen arguments can turn the checks off ([system calls](syscalls.md) §9). The fixes are planned
   for milestone M7.
-- Version 0.4.0 adds on-demand rewriting (M6). In `wait` mode a per-user service, `bincfid`,
-  rewrites a module the store lacks while the process waits ([user guide](usage.md), section 5).
+- Version 0.4.0 adds on-demand rewriting (M6). In `wait` mode a service, `bincfid`,
+  rewrites a module the store lacks while the process waits. By default each user runs their own;
+  version 0.5.0 adds one system service for every user, meant for servers
+  ([which one to use](usage.md#which-bincfid-to-use)).
 - Hardening and evaluation (M7) are in progress.
 
 Report vulnerabilities privately, as described in

@@ -150,7 +150,7 @@ Also:
 `warn`, when no copy can be had), jobs that outlive the service, a selectors loop with forked jobs instead of threads and a
 pool, and the store layout of "Deployment" kept, with `meta/`, `failed/` and `tmp/lock/` beside it.*
 
-**Role.** There is one service per user. It receives "instrument this file" requests from the instrumented ld.so in `wait` mode, and from the CLI (`prewarm`, `run`, `status`). It turns them into rewrite jobs, writes the results into the store, and replies. It never touches original files. While it's running it is the only thing that writes to the store; without it, `bincfi prewarm` writes directly, using the same lock and rename rules.
+**Role.** There is one service per user (the default; a system-wide one for every user was added later and is kept beside it: see "The system service"). It receives "instrument this file" requests from the instrumented ld.so in `wait` mode, and from the CLI (`prewarm`, `run`, `status`). It turns them into rewrite jobs, writes the results into the store, and replies. It never touches original files. While it's running it is the only thing that writes to the store; without it, `bincfi prewarm` writes directly, using the same lock and rename rules.
 
 ```
  instrumented ld.so (waitc.c)                      bincfid (Python, one per user)
