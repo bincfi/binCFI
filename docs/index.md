@@ -87,6 +87,7 @@ Report vulnerabilities privately, as described in
 |---|---|
 | [User guide](usage.md) | Installing, protecting programs, modes, violations, overrides, upgrades, limitations, uninstalling |
 | [JIT engines](jit-status.md) | Which JIT engines work under binCFI, and the gaps |
+| [Evaluation](evaluation.md) | How 0.5.0 was tested: 55 programs, test suites, speed, and what does not work yet |
 | [Compatibility](compat.md) | Supported systems, how they are tested, differences between glibc versions |
 | [System calls](syscalls.md) | Every system call binCFI handles or leaves alone, and the known gaps |
 | [Interface versions](abi.md) | Which loader runs which rewritten copy |
