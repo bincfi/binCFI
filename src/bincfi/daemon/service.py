@@ -39,10 +39,11 @@ import socket
 import stat
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from bincfi import abi, deploy, store
+from bincfi.daemon import pidfd, worker
 from bincfi.daemon import protocol as P
-from bincfi.daemon import worker
 from bincfi.daemon.jobs import EXEC, PREFETCH, WAITING, Job, Waiter
 from bincfi.daemon.listener import Listener
 from bincfi.daemon.scheduler import Scheduler
@@ -345,27 +346,48 @@ class Service:
                 return
             self._drop_unwaited()
         for job in self.scheduler.ready():
-            self._start(job)
+            try:
+                self._start(job)
+            except Exception as exc:  # never the service's end, nor a job that requests join and wait for
+                self._not_started(job, exc)
+
+    def _not_started(self, job: Job, exc: Exception) -> None:
+        """The job's process could not be started: whoever waits is told, and the next request
+        tries again (nothing goes into the failure cache)."""
+        self.log("internal", job=job.id, name=job.name, build_id=job.build_id, error=repr(exc))
+        self.counts["rewrite_failed"] += 1
+        waiters, job.waiters = job.waiters, []
+        self._forget(job)
+        for w in waiters:
+            self.waiting.pop(w.conn, None)
+            self._answer(w, ("fail", "INTERNAL", f"bincfid could not start the rewrite: {exc}"))
 
     def _start(self, job: Job) -> None:
         r, w = os.pipe2(os.O_CLOEXEC)
-        job.inherited = deploy.resident(os.getpid())
-        # The module's lock, taken here and inherited: a service killed right after the fork
-        # leaves no moment without it, so a waiting process sees the job (None: another writer
-        # holds it, and the job waits for it).
-        lock = store.take_module_lock(self.root, job.build_id)
-        pid = os.fork()
-        if pid == 0:  # the job: never returns
+        lock = None
+
+        def run() -> NoReturn:  # the job
             signal.set_wakeup_fd(-1)
             os.close(r)
             worker.run(job.fd, w, self.root, job.build_id, job.name, job.estimate, job.code, self.options,
                        job.prefetch, lock)
-        if lock is not None:
-            os.close(lock)
-        os.close(w)
+
+        try:
+            job.inherited = deploy.resident(os.getpid())
+            # The module's lock, taken here and inherited: a service killed right after the fork
+            # leaves no moment without it, so a waiting process sees the job (None: another writer
+            # holds it, and the job waits for it).
+            lock = store.take_module_lock(self.root, job.build_id)
+            pid, job.pidfd = pidfd.fork(run)
+        except BaseException:
+            os.close(r)
+            raise
+        finally:
+            if lock is not None:
+                os.close(lock)
+            os.close(w)
         os.set_blocking(r, False)
         job.pid, job.reader, job.started, job.stage = pid, r, time.monotonic(), "starting"
-        job.pidfd = os.pidfd_open(pid)
         self.scheduler.running[pid] = job
         self.sel.register(r, selectors.EVENT_READ, ("pipe", job))
         self.sel.register(job.pidfd, selectors.EVENT_READ, ("exit", job))

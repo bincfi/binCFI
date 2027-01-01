@@ -426,6 +426,40 @@ def test_a_rewriter_taken_over(served, switch, victim, how):
     assert "\\u001b" not in served.root("cat", system.STORE / "bincfid.log").stdout
 
 
+PIDFD = """
+import os, sys
+CHANGE
+import bincfi.daemon.system as S
+S.untrusted_installation = lambda: ''
+s = S.SystemService(); s.on_ready = lambda: print('serves', file=sys.stderr, flush=True); s.run()
+"""
+
+
+def _start_changed(served: Box, change: str) -> None:
+    served.stop()
+    served.daemon = subprocess.Popen(served.argv(f"{OPT}/bin/python3", "-c", PIDFD.replace("CHANGE", change)),
+                                     stderr=subprocess.PIPE, text=True)
+    assert "serves" in served.daemon.stderr.readline()
+
+
+def test_python_without_pidfd_open(served, switch, victim):
+    """docs/cases.md DEP-16, in the system service."""
+    _start_changed(served, "vars(os).pop('pidfd_open', None)")
+    r = run_switch(served, switch, "full", ALICE, victim[1])
+    assert (r.returncode, r.stdout) == (0, f"{victim[1]}: loaded 1\n"), r.stderr
+    assert not served.log("internal")
+
+
+def test_job_that_cannot_start(served, switch, victim):
+    """Every request is denied, none waits for ever, and no process is left."""
+    _start_changed(served, "def broken(pid): raise PermissionError(1, 'no pidfd')\nos.pidfd_open = broken")
+    for _ in range(2):
+        r = run_switch(served, switch, "full", ALICE, victim[1])
+        assert r.returncode == 127 and "loaded" not in r.stdout, r.stdout + r.stderr
+    pid = served.service_pid()
+    assert not Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+
+
 # -- keeping it ---------------------------------------------------------------------------------------------
 
 

@@ -123,6 +123,10 @@ jobs:
           ls -l /lib64/ld-bincfi64.so.2
       - name: Tests
         run: uv run pytest -ra --durations=20
+      - name: bincfid on a Python without os.pidfd_open (uv's 3.12.7; docs/cases.md DEP-16)
+        run: |
+          uv run --isolated --locked --python 3.12.7 python -c 'import os; assert not hasattr(os, "pidfd_open")'
+          uv run --isolated --locked --python 3.12.7 pytest -q tests/wait/test_service.py
 
   cross-version:
     # docs/abi.md: copies made by the base branch's binCFI and by this change's, under each

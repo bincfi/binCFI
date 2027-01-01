@@ -247,6 +247,65 @@ def test_lock_held_from_the_fork(wait_dir):
         svc.stop()
 
 
+# bincfid with os.pidfd_open changed by `{}` first
+CHANGED = f"""#!{sys.executable}
+import os, sys
+{{}}
+from bincfi.cli import main
+sys.exit(main())
+"""
+
+
+def _changed_service(wait_dir: Path, monkeypatch, change: str) -> Service:
+    script = wait_dir / "bincfid"
+    script.write_text(CHANGED.format(change))
+    script.chmod(0o755)
+    monkeypatch.setattr("tests.wait.conftest.BINCFI", script)
+    return Service(wait_dir / "store", str(wait_dir / "s.sock"), "--no-prefetch").start()
+
+
+def test_python_without_pidfd_open(wait_dir, monkeypatch):
+    """docs/cases.md DEP-16: a Python built without os.pidfd_open (uv's before 3.12.13, 3.13.14, 3.14.6)."""
+    svc = _changed_service(wait_dir, monkeypatch, "vars(os).pop('pidfd_open', None)")
+    try:
+        lib = system_lib(SMALL)
+        _ok_copy(client.request(svc.sock, lib, svc.root), svc.root)
+        assert not svc.events("internal")
+        assert svc.events("end")[0]["status"] == 0  # its exit was seen
+    finally:
+        svc.stop()
+
+
+def test_job_that_cannot_start(wait_dir, monkeypatch):
+    """Starting a job fails: every request is answered (the second used to join the dead job and
+    wait for ever), no process or lock is left, and once it works the module is rewritten."""
+    flag = wait_dir / "broken"
+    flag.touch()
+    svc = _changed_service(wait_dir, monkeypatch, f"""
+real = getattr(os, "pidfd_open", None)
+def pidfd_open(pid):
+    if os.path.exists({str(flag)!r}):
+        raise PermissionError(1, "no pidfd")
+    return real(pid)
+if real: os.pidfd_open = pidfd_open
+""")
+    try:
+        if not hasattr(os, "pidfd_open"):
+            pytest.skip("this Python has no os.pidfd_open to break")
+        lib = system_lib(SMALL)
+        for _ in range(2):
+            a = client.request(svc.sock, lib, svc.root, timeout=20)
+            assert a.final.code == "INTERNAL" and "could not start" in a.final.reason, a.final
+        assert [e["answer"] for e in svc.events("request")] == ["queued", "queued"]
+        assert not Path(f"/proc/{svc.pid}/task/{svc.pid}/children").read_text().split()
+        bid = store.read_build_id(lib)
+        assert not store.locked(store.lock_path(svc.root, bid)) and store.failure(svc.root, bid) is None
+        flag.unlink()
+        _ok_copy(client.request(svc.sock, lib, svc.root), svc.root)
+    finally:
+        svc.stop()
+
+
 def test_job_killed_is_not_a_failure(service):
     """The job killed (as by the OOM killer): FAIL INTERNAL, no failure-cache entry, and the
     next request rewrites the module."""

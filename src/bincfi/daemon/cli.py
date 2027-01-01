@@ -261,11 +261,13 @@ def _stop(args, root: Path, sock: str) -> int:
 
 def _pidfd(pid: int) -> int | None:
     """A pidfd of `pid` (readable once it exits); -1 if it is gone; None without pidfds."""
+    from bincfi.daemon import pidfd
+
     try:
-        return os.pidfd_open(pid)
+        return pidfd.pidfd_open(pid)
     except ProcessLookupError:
         return -1
-    except (OSError, AttributeError):
+    except OSError:
         return None
 
 
