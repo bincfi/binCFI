@@ -117,6 +117,6 @@ and [check the running service](services.md#verify-protection).
 
 [Browse the GHCR catalog →](catalog/index.md){ .md-button .md-button--primary }
 
-The [service recipes](services.md) build
-local images today. If a build or startup fails, follow the
-[troubleshooting guide](troubleshooting.md).
+NGINX, Redis, Valkey and Memcached are ready to pull from GHCR. To build and
+compare the services locally, use the [service recipes](services.md). If a
+build or startup fails, follow the [troubleshooting guide](troubleshooting.md).
