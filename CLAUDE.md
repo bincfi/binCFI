@@ -26,7 +26,7 @@ binCFI is a new implementation, written from the published paper and this reposi
 src/bincfi/      the tool: cli.py, abi.py (the header format and interface versions: docs/abi.md), store.py, deploy.py, discover.py (prewarm's predictions), progress.py (the progress display of long commands), elf/ (reader, writer), disasm/, analysis/ (anchors: M5d shadow stack hooks), rewrite/ (emit, mtt, assemble, rewriter, ldso, libffi, ehframe: translated FDEs and LSDAs, rseq: translated rseq descriptors), runtime/ (lookup.s; ldso/rt.c + rt.s: the loader's runtime; ldso/waitc.c: wait mode's client, included by rt.c)
                  daemon/: bincfid, wait mode's rewriting service (M6): protocol (the wire format; the one source of waitc.c's constants), listener (socket,
                  systemd activation, one service per socket), jobs, scheduler (priorities, memory budget), worker (a job: own session, own limits,
-                 outlives the service), service (the selectors loop), cli (`bincfi daemon`), systemd/ (the user units `daemon enable` writes; system/: `--system`'s);
+                 outlives the service), service (the selectors loop), pidfd (the system call, also where Python lacks it), cli (`bincfi daemon`), systemd/ (the user units `daemon enable` writes; system/: `--system`'s);
                  system (the system service: publisher and rewriter); system.py beside store.py: its store's trees and who may write them
                  jit/: everything about JIT engines, kept apart from the general code (docs/design.md "JIT engines" item 9; tests/unit/test_jit_separation.py):
                  core (requests of executable memory, allowed sets, entries), catalog (the name list), engines/ (pcre2, cpython, opcache, v8, postgres: each engine's facts and

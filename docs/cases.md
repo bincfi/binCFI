@@ -2965,6 +2965,22 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **Test:** `test_discover.py`: `test_auto_manifests`, `test_perl_brings_its_xs_modules`.
 - **Commit:** (this change).
 
+### DEP-16 bincfid never finished a rewrite on a Python without `os.pidfd_open`
+- **Where:** wait mode, per-user and system service, run by a Python built with headers older than
+  Linux 5.3: uv's builds of 3.12.0 to 3.12.12, 3.13.0 to 3.13.13 and 3.14.0 to 3.14.5 (33 versions,
+  each tested with the fix). Its later ones and Ubuntu's 3.12.3 have it.
+  Found by the independent evaluation of v0.5.0 (Varnish's VCL, C14).
+- **Symptom:** `bincfid` starts; the protected program waits for ever. The log has
+  `AttributeError("module 'os' has no attribute 'pidfd_open'")`.
+- **Cause:** the service forked the job, then failed to open its pidfd. The job stayed registered
+  as if it ran, so the next request for the module joined it, and no one saw it end.
+- **Fix:** `daemon/pidfd.py` makes the system call through libc where Python lacks it. And a job
+  that cannot be started, for whatever reason, is killed and dropped, and its waiters get FAIL
+  INTERNAL; nothing goes into the failure cache, so the next request tries again.
+- **Test:** `tests/wait/test_service.py` and `tests/sysd/test_system.py`:
+  `test_python_without_pidfd_open`, `test_job_that_cannot_start`.
+- **Commit:** (this change).
+
 ## Toolchains and distributions (M5e)
 
 ### TC-1 GCC 7 does not know `-fcf-protection`

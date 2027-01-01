@@ -42,10 +42,11 @@ import stat
 import tempfile
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from bincfi import abi, deploy, store, system
+from bincfi.daemon import pidfd, worker
 from bincfi.daemon import protocol as P
-from bincfi.daemon import worker
 from bincfi.daemon.jobs import EXEC, WAITING, Job, Waiter
 from bincfi.daemon.listener import Listener, ListenerError
 from bincfi.daemon.scheduler import Scheduler
@@ -308,18 +309,26 @@ class SystemService(Service):
         as_uid, as_gid = (uid, gid) if uid != 0 else self.account
         r, w = os.pipe2(os.O_CLOEXEC)
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-        pid = os.fork()
-        if pid == 0:
+
+        def run() -> NoReturn:
             signal.set_wakeup_fd(-1)
             os.close(r)
             Publisher(system.tree(uid), uid, as_uid, as_gid, bid, name, self.options, self.quota, w).run(conn, theirs)
-        theirs.close()
-        os.close(w)
+
+        try:
+            pid, fd = pidfd.fork(run)
+        except BaseException:
+            os.close(r)
+            ours.close()
+            raise
+        finally:
+            theirs.close()
+            os.close(w)
         os.set_blocking(r, False)
         job = Job(self.seq, bid, name, -1, 0, 0, priority, self.seq, False)
         job.uid, job.process, job.go, job.reader = uid, pid, ours, r
         job.inherited = deploy.resident(os.getpid())
-        job.stage, job.pidfd = "queued", os.pidfd_open(pid)
+        job.stage, job.pidfd = "queued", fd
         self.jobs[(uid, bid)] = job
         self.sel.register(r, selectors.EVENT_READ, ("pipe", job))
         self.sel.register(job.pidfd, selectors.EVENT_READ, ("exit", job))
