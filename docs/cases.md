@@ -3738,9 +3738,10 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
 - **A function placed right after a call to a noreturn function is a return target.** In
   glibc 2.41 (Debian 13) and 2.44 (Fedora 45), built without CET padding, `_Fork` ends with
   `call __stack_chk_fail` and `_exit` starts at that call's return address, so `_exit` is in
-  libc's RET table (RA), as the policy says every call's continuation is. A hijacked return
-  into `_exit` passes there (found by the M5e matrix: `test_hijack`'s ret-libc scenario,
-  which now picks a victim outside the RET table). Dropping RA for calls to functions known
+  libc's RET table (RA), as the policy says every call's continuation is. Found by the M5e
+  matrix (`test_hijack`'s ret-libc scenario, which now picks a victim outside the RET table).
+  A hijacked return into `_exit` is a violation since M5d, whose returns do not use the table;
+  an unlabelled indirect jump (`ijmp`), which does, can still reach it. Dropping RA for calls to functions known
   not to return would close it; it is a policy refinement, not done.
 - **glibc before 2.35: `_dl_tlsdesc_resolve_hold` passes itself as `lea . -
   _dl_tlsdesc_resolve_hold(%rip),%rsi`.** That is the instruction's offset in the function used
@@ -3751,14 +3752,15 @@ overlay. Data inside code (OVL-1, OVL-3) is now always read as it is in the orig
   Static programs linked against these glibcs carry the same code (Debian 11's static-pie
   `ldconfig`, 0xae3b1). glibc 2.35 removed the lazy TLS descriptor code.
   `test_targets::test_ldso_resolver_jumps_are_plt_class` accepts exactly this shape.
-- **M5c: after a C++ exception through a libgcc built without CET, the frames above the
-  landing frame are table-checked.** Debian 11's libgcc 10 installs the landing pad with
+- ~~**M5c: after a C++ exception through a libgcc built without CET, the frames above the
+  landing frame are table-checked.**~~ **Closed by M5d** (its P9 pops exactly the unwound
+  frames for both exit forms, and no return uses the RET table). Under M5c: Debian 11's libgcc 10 installs the landing pad with
   `mov %rcx,%rsp; ret` (with CET: `pop %rcx; jmp *%rcx`, an unlabelled jump that drops exactly
-  the entries below the new %rsp). That `ret` is in a function that moves %rsp, so it is
-  checked leniently (`__bincfi_ret_sw`): the mismatching entry is dropped and an empty one
-  hides the rest, so the frames still live above the landing frame fall back to the RET table
-  until they return. M5d's P9 pops exactly the unwound frames for both exit forms.
-  `test_shadow_stack::test_overwritten_return_address[throw-*]` expects the table there.
+  the entries below the new %rsp). That `ret` is in a function that moves %rsp, so it was
+  checked leniently (`__bincfi_ret_sw`): the mismatching entry was dropped and an empty one
+  hid the rest, so the frames still live above the landing frame fell back to the RET table
+  until they returned. `test_shadow_stack::test_overwritten_return_address[throw-*]` now
+  expects a violation there.
 - **Misaligned candidates that are not code pointers** (M5e sweep, `scan_system.py` on 29
   roots). In non-PIE executables, absolute immediates are code-pointer candidates, and integer
   constants whose value falls inside a large text range count too: flag masks in GCC's

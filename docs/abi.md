@@ -17,7 +17,7 @@ at 1.
 
 | Byte | Interface | What it covers | Non-zero in |
 |---|---|---|---|
-| 0 | `core` | the header's fixed part; the link page's slots; the RET/CALL/IJ/tail/jump-table lookups and the loader's cross-module dispatchers (registers, flags, stack); the MTT tables; the shadow-stack ring (the per-thread header at `%gs`, its entries, the push in call stubs and the pop in returns); translated unwind tables | every copy |
+| 0 | `core` | the header's fixed part; the link page's slots; the RET/CALL/IJ/tail/jump-table lookups and the loader's cross-module dispatchers (registers, flags, stack); the MTT tables; the shadow stack (the per-thread header at `%gs`, its entries and their twins, the push in call stubs and the pop in returns); translated unwind tables | every copy |
 | 1 | `sys` | hooked `syscall` sites (the site table, `rt_syscall`), clone-family stubs and the child's first handler, translated rseq descriptors | copies with system-call sites or rseq (libc, ld.so, a few others) |
 | 2 | `hooks` | M5d's hooks: glibc's and libgcc's anchors (setjmp/longjmp, contexts, vfork, cancellation, eh_return), stack switches (cases.md SS-14), the landing-pad table | glibc, libgcc_s, C++ modules with landing pads, coroutine code |
 | 3 | `ffi` | libffi's closures (header field 84, flags 8 and 64, `MAP_FFI`) | libffi |
@@ -73,7 +73,7 @@ the field of that interface in `abi.py`:
 A fix that changes no interface (an analysis improvement, a bug fixed inside the loader or the
 rewriter) bumps nothing. Two copies in one process differ in a field only inside the loader's
 range, which only additive bumps widen, so they work together by definition: **a change to
-anything copies share with each other (the ring's entries, unwind tables, the engine modules
+anything copies share with each other (the shadow stack's entries, unwind tables, the engine modules
 of one engine) is breaking**.
 
 Record every bump in the history below. `tests/unit/test_abi.py` keeps a snapshot of each
