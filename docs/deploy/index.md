@@ -115,7 +115,7 @@ and [check the running service](services.md#verify-protection).
 
 ## Pre-hardened images
 
-[Browse the GHCR catalog →](catalog/index.md){ .md-button .md-button--primary }
+[Launch any of the 17 images →](catalog/index.md){ .md-button .md-button--primary }
 
 Pull 17 public Linux amd64 images from GHCR, including 11 based on official
 upstream builds and six Debian reference images. Each uses prewarm + deny.
