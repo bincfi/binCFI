@@ -4,6 +4,11 @@ Run any of **17 public images** on Linux amd64 with Docker. Each uses binCFI
 0.5.0 with prewarm + deny. Docker downloads missing images from GHCR without
 a login. The examples use [the default tag](#choose-a-tag).
 
+These are unofficial modified builds by the binCFI project. They are not
+affiliated with, endorsed or supported by the upstream projects.
+[Report problems to us](https://github.com/bincfi/bincfi-images/issues), not
+upstream. See [trademarks](#trademarks).
+
 [Web servers & sites](#web) · [Caches](#caches) · [Databases](#databases) ·
 [Apps & tools](#apps) · [Network services](#network)
 
@@ -506,3 +511,14 @@ before replacing an image you already use.
 For another service or extra modules, [harden your own image](../../docker.md).
 To compare original and protected services built locally, use the
 [service recipes](../services.md).
+
+## Trademarks { #trademarks }
+
+Product names are trademarks of their respective owners and only identify the
+original software.
+
+Redis is a registered trademark of Redis Ltd. Any rights therein are reserved
+to Redis Ltd.
+
+Postgres, PostgreSQL and the Slonik Logo are trademarks or registered
+trademarks of the PostgreSQL Community Association of Canada.
