@@ -45,3 +45,23 @@
   .deploy-grid, .deploy-flow { grid-template-columns: 1fr; }
   .deploy-flow > div + div::before { content: "↓"; left: 49%; top: -1.55rem; }
 }
+
+/* Keep the service and image family visible when the instructions are closed. */
+.md-typeset details.image-demo {
+  border-color: var(--md-default-fg-color--lightest);
+  font-size: .78rem;
+  scroll-margin-top: 4rem;
+}
+.md-typeset details.image-demo > summary {
+  background-color: var(--md-code-bg-color);
+  padding-left: .75rem;
+}
+.md-typeset details.image-demo > summary::before { display: none; }
+.md-typeset details.image-demo > summary span {
+  display: inline-block;
+  margin-left: .45rem;
+  font-size: .66rem;
+  font-weight: 400;
+  color: var(--md-default-fg-color--light);
+}
+.md-typeset details.image-demo[open] { border-color: var(--md-accent-fg-color); }
